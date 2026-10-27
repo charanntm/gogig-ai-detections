@@ -1,0 +1,159 @@
+<p align="center">
+  <img src="gogig-logo.png" alt="gOGig" width="360" />
+</p>
+
+<h1 align="center">gOGig AI Detections</h1>
+
+<p align="center">
+  A FastAPI service that sends a task's photos and a prompt to Claude for
+  analysis, and writes the result back into the platform's TaskActionResults
+  table.
+</p>
+
+---
+
+## What is gogig-ai-detections?
+
+`gogig-ai-detections` is a small Python/FastAPI service meant to run on a box with
+[Claude Code](https://claude.com/claude-code) installed. It exposes one job:
+given a `taskId`, a free-form prompt, and some image URLs, ask Claude to look
+at the images and answer the prompt — then save that answer where the rest of
+the gOGig platform already looks for detection results.
+
+Every result is treated as one more **action**, the same model `gogig-detections`
+uses: the outcome lands in `TaskActionResults` under the action `ai_analysis`,
+so anything already reading that table (reports, dashboards, review tools) can
+pick it up without knowing this service exists.
+
+## How it works
+
+```
+POST /analyze { taskId, prompt, imageUrls? }
+        │
+        ├─ 0. authenticate (see Auth below) — 401/403 if it fails
+        ├─ 1. look up the task (404 if it doesn't exist)
+        ├─ 2. return 202 immediately
+        │
+        └─ 3. in the background:
+               a. download each image URL to a temp folder
+               b. run `claude -p "<prompt + image paths>" --output-format json`
+               c. write ONE row to TaskActionResults:
+                    success   → propertyResult = "analysed", resultMetadata = the answer
+                    no_result → Claude ran but gave back nothing usable
+                    failed    → download error, timeout, or Claude itself errored
+```
+
+The request never waits for Claude — it's a fire-and-forget call. There's no
+`pending`/`running` placeholder row either; the first (and only) row written
+for a task is already the final outcome.
+
+### Auth
+
+Two ways to authenticate, same shape as `gogig-detections`' own auth:
+
+| Credential | Header | Access |
+|---|---|---|
+| Service API key | `X-API-Key: <GOGIG_AI_SERVICE_API_KEY>` | **Every** route — bypasses per-route permission checks entirely. |
+| User JWT | `Authorization: Bearer <jwt>` | Only routes whose required permission is present in the JWT's `permissions` claim. |
+
+Each protected route declares the permission it needs (`/analyze` needs
+`ai:analyze`). A JWT missing that permission gets `403`; no credentials at
+all, or an invalid/expired JWT, gets `401`. `/health` needs neither — it's
+public, for health checks.
+
+```bash
+# service key — works on any route
+curl -H "X-API-Key: $GOGIG_AI_SERVICE_API_KEY" ...
+
+# user JWT — only works on routes this token's permissions cover
+curl -H "Authorization: Bearer $JWT" ...
+```
+
+### Project layout
+
+```
+main.py                        FastAPI app, mounts the router
+app/
+  core/
+    settings.py                 env vars, validated with pydantic-settings
+    db.py                       SQLAlchemy engine/session
+    auth.py                     service key + per-route JWT permission check
+  routers/
+    analyze.py                  POST /analyze + the background job
+  services/
+    claude_runner.py            downloads images, runs headless claude
+    task_action_results.py      writes the TaskActionResults row
+  schemas.py                    request/response models
+docs/
+  ai-analysis-action.sql        one-time DB setup (see below)
+```
+
+## Setup
+
+### 1. Prerequisites
+
+- Python 3.12+
+- [`uv`](https://docs.astral.sh/uv/) for dependency management
+- The [`claude`](https://claude.com/claude-code) CLI installed and logged in
+  on whatever box actually runs this service (it's invoked as a subprocess)
+- Network access to the same MySQL database the rest of the gOGig backend uses
+
+### 2. Install dependencies
+
+```bash
+uv sync
+```
+
+### 3. Configure environment
+
+Copy `.env.example` to `.env` (or ask a teammate for the real one) and fill in:
+
+| Variable | Required | Meaning |
+|---|---|---|
+| `DB_URL` | yes | SQLAlchemy MySQL URL, e.g. `mysql+pymysql://user:pass@host:3306/dbname` |
+| `GOGIG_AI_SERVICE_API_KEY` | yes | Static service key accepted via `X-API-Key` — grants access to every route |
+| `JWT_SECRET` | yes | HS256 shared secret for verifying user JWTs (must match whatever signs them) |
+| `JWT_ALGORITHM` | no | Default `HS256` |
+| `JWT_ISSUER` / `JWT_AUDIENCE` | no | If set, the token's `iss`/`aud` claim must match |
+| `JWT_REQUIRE_EXP` | no | Default `true` — reject JWTs with no `exp` claim |
+| `DB_POOL_SIZE` | no | Connection pool size (default `10`) |
+| `DB_MAX_OVERFLOW` | no | Extra connections beyond the pool (default `20`) |
+| `CLAUDE_BIN` | no | Path to the `claude` executable (default `claude`) |
+| `CLAUDE_MODEL` | no | Override the model (default: whatever the CLI itself defaults to) |
+| `CLAUDE_TIMEOUT_SECONDS` | no | Kill the `claude` subprocess after this long (default `300`) |
+| `ANALYSIS_TMP_DIR` | no | Where downloaded images are staged (default `/tmp/gogig-ai-detections`) |
+| `IMAGE_DOWNLOAD_TIMEOUT_SECONDS` | no | Per-image download timeout (default `30`) |
+
+Missing or malformed required vars fail loudly at startup — see `app/core/settings.py`.
+
+### 4. One-time database setup
+
+`TaskActionResults.actionName` is a foreign key into `Actions`, so the
+`ai_analysis` action has to exist there before the first write:
+
+```bash
+mysql ... < docs/ai-analysis-action.sql
+```
+
+### 5. Run it
+
+```bash
+uv run uvicorn main:app --reload --port 8000
+```
+
+### 6. Try it
+
+```bash
+curl -s -X POST http://127.0.0.1:8000/analyze \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: $GOGIG_AI_SERVICE_API_KEY" \
+  -d '{"taskId": "<a real taskId>", "prompt": "Reply with exactly: OK"}'
+```
+
+Then check the result:
+
+```sql
+SELECT status, propertyResult, resultMetadata, errorType, errorText
+FROM TaskActionResults
+WHERE taskId = '<that taskId>' AND actionName = 'ai_analysis';
+```

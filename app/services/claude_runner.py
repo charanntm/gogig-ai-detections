@@ -1,0 +1,131 @@
+"""Downloads a request's images and runs them past headless Claude Code.
+
+`claude -p` can only Read local files, not URLs, so every image is fetched
+into its own temp dir first; that dir is passed via `--add-dir` since it's
+outside the service's own cwd. `--allowedTools Read` plus
+`--permission-mode bypassPermissions` keeps this to a pure read-and-answer
+call with no interactive permission prompt to hang on (nothing is listening
+to answer one) and no ability to edit/run anything on the box.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import shutil
+import subprocess
+import tempfile
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+
+import httpx
+
+from app.core.settings import settings
+
+logger = logging.getLogger("claude_runner")
+
+
+class ClaudeRunError(Exception):
+    def __init__(self, error_type: str, message: str):
+        super().__init__(message)
+        self.error_type = error_type
+
+
+@dataclass
+class ClaudeResult:
+    response: str
+    duration_ms: int | None
+    raw: dict
+
+
+def _download_images(image_urls: list[str], dest_dir: Path) -> list[Path]:
+    paths: list[Path] = []
+    with httpx.Client(timeout=settings.image_download_timeout_seconds, follow_redirects=True) as client:
+        for index, url in enumerate(image_urls):
+            try:
+                resp = client.get(url)
+                resp.raise_for_status()
+            except httpx.HTTPError as e:
+                raise ClaudeRunError(
+                    "image_download_failed", f"Failed to download image {index} ({url}): {e}"
+                ) from e
+
+            suffix = Path(url.split("?", 1)[0]).suffix or ".jpg"
+            dest = dest_dir / f"image_{index}{suffix}"
+            dest.write_bytes(resp.content)
+            paths.append(dest)
+    return paths
+
+
+def _build_prompt(prompt: str, image_paths: list[Path]) -> str:
+    if not image_paths:
+        return prompt
+    listed = "\n".join(f"- {p}" for p in image_paths)
+    return f"{prompt}\n\nImages to analyze (read each with the Read tool):\n{listed}"
+
+
+def run_claude(prompt: str, image_urls: list[str]) -> ClaudeResult:
+    run_dir = Path(tempfile.gettempdir()) / "gogig-ai-detections" / uuid.uuid4().hex
+    run_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        image_paths = _download_images(image_urls, run_dir)
+        full_prompt = _build_prompt(prompt, image_paths)
+
+        cmd = [
+            settings.claude_bin,
+            "-p",
+            full_prompt,
+            "--output-format",
+            "json",
+            "--permission-mode",
+            "bypassPermissions",
+            "--allowedTools",
+            "Read",
+        ]
+        if image_paths:
+            cmd += ["--add-dir", str(run_dir)]
+        if settings.claude_model:
+            cmd += ["--model", settings.claude_model]
+
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=settings.claude_timeout_seconds,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as e:
+            raise ClaudeRunError(
+                "timeout", f"claude did not finish within {settings.claude_timeout_seconds}s"
+            ) from e
+
+        # claude exits 1 even on a well-formed `is_error: true` JSON result
+        # (e.g. "Not logged in"), so the real reason lives on stdout — parse
+        # it before trusting the exit code at all. Only a genuinely empty or
+        # non-JSON stdout (crash before producing output) falls back to the
+        # bare exit-code/stderr error below.
+        try:
+            payload = json.loads(proc.stdout)
+        except json.JSONDecodeError as e:
+            if proc.returncode != 0:
+                raise ClaudeRunError(
+                    "claude_exit_nonzero",
+                    f"claude exited {proc.returncode}: {(proc.stderr or proc.stdout)[:2000]}",
+                ) from e
+            raise ClaudeRunError(
+                "invalid_json_output", f"Could not parse claude's output: {e}"
+            ) from e
+
+        if payload.get("is_error"):
+            raise ClaudeRunError(
+                "claude_reported_error", str(payload.get("result") or payload)
+            )
+
+        return ClaudeResult(
+            response=payload.get("result", ""),
+            duration_ms=payload.get("duration_ms"),
+            raw=payload,
+        )
+    finally:
+        shutil.rmtree(run_dir, ignore_errors=True)

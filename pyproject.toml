@@ -1,0 +1,13 @@
+[project]
+name = "gogig-ai-detections"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi[standard]>=0.162.0",
+    "uvicorn[standard]>=0.54.0",
+    "sqlalchemy>=2.0",
+    "pymysql>=1.1",
+    "httpx>=0.27",
+    "python-dotenv>=1.0",
+    "pyjwt>=2.9",
+]
