@@ -82,6 +82,7 @@ def _process_analysis(
             result_metadata={
                 "response": parse_response(result.response),
                 "durationMs": result.duration_ms,
+                "imageUrls": image_urls,
             },
             replace_metadata=True,
             duration_ms=result.duration_ms,
