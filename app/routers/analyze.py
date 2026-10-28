@@ -14,6 +14,7 @@ from app.core.auth import require_permission
 from app.core.db import get_db, new_session
 from app.schemas import AnalyzeAccepted, AnalyzeRequest
 from app.services.claude_runner import ClaudeRunError, run_claude
+from app.services.response_parser import parse_response
 from app.services.task_action_results import fetch_task_gig_id, task_exists, upsert_result
 
 logger = logging.getLogger("analyze_router")
@@ -78,7 +79,10 @@ def _process_analysis(
             item_type,
             status="success",
             property_result="analysed",
-            result_metadata={"response": result.response, "durationMs": result.duration_ms},
+            result_metadata={
+                "response": parse_response(result.response),
+                "durationMs": result.duration_ms,
+            },
             replace_metadata=True,
             duration_ms=result.duration_ms,
             gig_id=gig_id,
