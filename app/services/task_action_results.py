@@ -2,10 +2,15 @@
 mirroring gogig-detections' app/task_action_results.py _upsert: same
 INSERT ... ON DUPLICATE KEY UPDATE shape, same (taskId, itemType, propertyName)
 unique key (uxUnit — actionName is a plain FK'd column, not part of the key
-itself; different actions stay disambiguated because each has its own fixed
-propertyName), same JSON_MERGE_PATCH-by-default resultMetadata. Only this one
-action/propertyName is ever written here, so there is no PROPERTY_NAME map or
-action parameter to thread through.
+itself), same JSON_MERGE_PATCH-by-default resultMetadata.
+
+propertyName is per-call, not fixed: a gig's GigDetails.aiAnalysisConfig can
+name several distinct analyses (findLeads, wallPaintingAnalysis, ...) on one
+task, each dispatched as its own /analyze request carrying its own
+propertyName (see app/schemas.py's AnalyzeRequest) — each needs its own row,
+which is exactly what varying propertyName in the unique key buys. settings.
+PROPERTY_NAME is only the schema-level default for callers that don't send
+one.
 """
 from __future__ import annotations
 
@@ -41,6 +46,7 @@ def upsert_result(
     task_id: str,
     item_type: str,
     *,
+    property_name: str = PROPERTY_NAME,
     status: str | None = UNSET,
     property_result: str | None = UNSET,
     reason: str | None = UNSET,
@@ -83,7 +89,7 @@ def upsert_result(
         "t": task_id,
         "actionName": ACTION_NAME,
         "i": item_type,
-        "p": PROPERTY_NAME,
+        "p": property_name,
         "g": gig_id,
     }
     sets = ["gigId = COALESCE(new.gigId, TaskActionResults.gigId)"]

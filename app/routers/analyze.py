@@ -26,11 +26,18 @@ ANALYZE_PERMISSION = "ai:analyze"
 
 
 def _process_analysis(
-    task_id: str, item_type: str, prompt: str, image_urls: list[str], gig_id: str | None
+    task_id: str, item_type: str, prompt: str, image_urls: list[str], gig_id: str | None,
+    property_name: str,
 ) -> None:
     """Writes exactly once, with a terminal status — no pending/running
     placeholder row. success: propertyResult="analysed", resultMetadata
-    holds the actual response. no_result/failed: propertyResult stays NULL."""
+    holds the actual response. no_result/failed: propertyResult stays NULL.
+
+    property_name: which TaskActionResults.propertyName this result belongs
+    under (findLeads, wallPaintingAnalysis, ... or the default "aiAnalysis")
+    — part of the row's unique key alongside itemType, so a task with
+    several analyses configured gets a separate row per analysis instead of
+    colliding on one."""
     db = new_session()
     try:
         try:
@@ -40,6 +47,7 @@ def _process_analysis(
                 db,
                 task_id,
                 item_type,
+                property_name=property_name,
                 status="failed",
                 property_result=None,
                 error_type=e.error_type,
@@ -53,6 +61,7 @@ def _process_analysis(
                 db,
                 task_id,
                 item_type,
+                property_name=property_name,
                 status="failed",
                 property_result=None,
                 error_type=type(e).__name__,
@@ -66,6 +75,7 @@ def _process_analysis(
                 db,
                 task_id,
                 item_type,
+                property_name=property_name,
                 status="no_result",
                 property_result=None,
                 reason="empty_response",
@@ -78,6 +88,7 @@ def _process_analysis(
             db,
             task_id,
             item_type,
+            property_name=property_name,
             status="success",
             property_result="analysed",
             result_metadata={
@@ -112,6 +123,7 @@ def analyze(req: AnalyzeRequest, background_tasks: BackgroundTasks, db: Session 
         req.prompt,
         [str(u) for u in req.imageUrls],
         gig_id,
+        req.propertyName,
     )
 
     return AnalyzeAccepted(taskId=req.taskId, itemType=req.itemType)
