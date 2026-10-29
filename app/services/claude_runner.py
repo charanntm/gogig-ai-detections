@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import shutil
 import subprocess
 import tempfile
@@ -34,6 +35,25 @@ from app.services.claude_accounts import list_claude_account_binaries
 from app.services.slack_alert import send_alert
 
 logger = logging.getLogger("claude_runner")
+
+# A `~/.bashrc` PATH export (where the account wrapper scripts -- e.g.
+# devjit_claude, chaithanya_claude -- typically live, in ~/.local/bin) only
+# applies to interactive shells. A systemd/supervisor/docker-launched
+# service process never sources .bashrc, so its inherited PATH can lack
+# that directory even though the same binary resolves fine from a terminal.
+# Explicitly add the common locations so account binaries are found
+# regardless of how this service itself was started.
+_EXTRA_BIN_DIRS = [
+    str(Path.home() / ".local" / "bin"),
+    "/usr/local/bin",
+]
+
+
+def _subprocess_env() -> dict:
+    env = os.environ.copy()
+    current_path = env.get("PATH", "")
+    env["PATH"] = os.pathsep.join(_EXTRA_BIN_DIRS + ([current_path] if current_path else []))
+    return env
 
 
 class ClaudeRunError(Exception):
@@ -100,6 +120,7 @@ def _run_once(claude_bin: str, full_prompt: str, run_dir: Path, image_paths: lis
             text=True,
             timeout=settings.claude_timeout_seconds,
             check=False,
+            env=_subprocess_env(),
         )
     except subprocess.TimeoutExpired as e:
         raise ClaudeRunError(
