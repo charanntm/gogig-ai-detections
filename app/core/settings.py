@@ -19,11 +19,31 @@ class Settings(BaseSettings):
     db_pool_size: int = Field(default=10, alias="DB_POOL_SIZE", gt=0)
     db_max_overflow: int = Field(default=20, alias="DB_MAX_OVERFLOW", ge=0)
 
-    # Headless `claude` CLI invocation.
+    # Headless `claude` CLI invocation. claude_bin is the last-resort
+    # fallback when the Actions-table account selector (see
+    # app/services/claude_accounts.py) has nothing configured or the DB is
+    # unreachable -- normal operation picks the binary per-call from there.
     claude_bin: str = Field(default="claude", alias="CLAUDE_BIN")
     claude_timeout_seconds: int = Field(
         default=300, alias="CLAUDE_TIMEOUT_SECONDS", gt=0)
     claude_model: str | None = Field(default=None, alias="CLAUDE_MODEL")
+
+    # Best-effort Slack alert on a Claude account failure (app/services/
+    # slack_alert.py) -- matches gogig-detections' UNHANDLED_SLACK_WEBHOOK_URL
+    # so an alert from either service posts to the same channel/shape. Unset
+    # = alerting silently no-ops, same as that sibling implementation.
+    slack_webhook_url: str | None = Field(
+        default=None, alias="UNHANDLED_SLACK_WEBHOOK_URL")
+
+    # Local Qwen3-VL inference (app/services/qwen_runner.py) -- not wired
+    # into /analyze yet, these only take effect once something calls
+    # run_qwen(). qwen_device left unset lets transformers' device_map="auto"
+    # pick the GPU if present, else falls back to CPU.
+    qwen_model: str = Field(
+        default="Qwen/Qwen3-VL-2B-Instruct", alias="QWEN_MODEL")
+    qwen_max_new_tokens: int = Field(
+        default=512, alias="QWEN_MAX_NEW_TOKENS", gt=0)
+    qwen_device: str | None = Field(default=None, alias="QWEN_DEVICE")
 
     # Where this service downloads a request's images before handing their
     # local paths to `claude -p` (the CLI can only Read local files, not URLs).

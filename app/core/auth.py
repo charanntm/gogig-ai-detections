@@ -21,7 +21,7 @@ API_KEY_HEADER = "X-API-Key"
 
 _bearer_scheme = HTTPBearer(
     auto_error=False, bearerFormat="JWT",
-    description="Paste a JWT here (Swagger adds the 'Bearer ' prefix).",
+    description="Paste a JWT here (Swagger adds the 'Bearer '   ).",
 )
 _apikey_scheme = APIKeyHeader(
     name=API_KEY_HEADER, auto_error=False,

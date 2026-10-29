@@ -6,6 +6,14 @@ outside the service's own cwd. `--allowedTools Read` plus
 `--permission-mode bypassPermissions` keeps this to a pure read-and-answer
 call with no interactive permission prompt to hang on (nothing is listening
 to answer one) and no ability to edit/run anything on the box.
+
+Which `claude` binary actually gets invoked is not fixed: app/services/
+claude_accounts.py picks an ordered list of candidate binaries (different
+Claude Code accounts) from the Actions table, so multiple accounts can be
+rotated through without a redeploy. If the active account's call fails, the
+next one in that list is tried automatically, and each failure posts a
+Slack alert (app/services/slack_alert.py) so a dead/rate-limited account
+gets noticed even when a fallback papers over it for the caller.
 """
 from __future__ import annotations
 
@@ -20,7 +28,10 @@ from pathlib import Path
 
 import httpx
 
+from app.core.db import new_session
 from app.core.settings import settings
+from app.services.claude_accounts import list_claude_account_binaries
+from app.services.slack_alert import send_alert
 
 logger = logging.getLogger("claude_runner")
 
@@ -64,6 +75,70 @@ def _build_prompt(prompt: str, image_paths: list[Path]) -> str:
     return f"{prompt}\n\nImages to analyze (read each with the Read tool):\n{listed}"
 
 
+def _run_once(claude_bin: str, full_prompt: str, run_dir: Path, image_paths: list[Path]) -> ClaudeResult:
+    """One subprocess call against one specific claude binary/account."""
+    cmd = [
+        claude_bin,
+        "-p",
+        full_prompt,
+        "--output-format",
+        "json",
+        "--permission-mode",
+        "bypassPermissions",
+        "--allowedTools",
+        "Read",
+    ]
+    if image_paths:
+        cmd += ["--add-dir", str(run_dir)]
+    if settings.claude_model:
+        cmd += ["--model", settings.claude_model]
+
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=settings.claude_timeout_seconds,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as e:
+        raise ClaudeRunError(
+            "timeout", f"claude did not finish within {settings.claude_timeout_seconds}s"
+        ) from e
+    except FileNotFoundError as e:
+        raise ClaudeRunError(
+            "claude_bin_not_found", f"'{claude_bin}' is not on PATH: {e}"
+        ) from e
+
+    # claude exits 1 even on a well-formed `is_error: true` JSON result
+    # (e.g. "Not logged in"), so the real reason lives on stdout — parse
+    # it before trusting the exit code at all. Only a genuinely empty or
+    # non-JSON stdout (crash before producing output) falls back to the
+    # bare exit-code/stderr error below.
+    try:
+        payload = json.loads(proc.stdout)
+    except json.JSONDecodeError as e:
+        if proc.returncode != 0:
+            raise ClaudeRunError(
+                "claude_exit_nonzero",
+                f"claude exited {proc.returncode}: {(proc.stderr or proc.stdout)[:2000]}",
+            ) from e
+        raise ClaudeRunError(
+            "invalid_json_output", f"Could not parse claude's output: {e}"
+        ) from e
+
+    if payload.get("is_error"):
+        raise ClaudeRunError(
+            "claude_reported_error", str(payload.get("result") or payload)
+        )
+
+    return ClaudeResult(
+        response=payload.get("result", ""),
+        duration_ms=payload.get("duration_ms"),
+        raw={**payload, "claudeAccount": claude_bin},
+    )
+
+
 def run_claude(prompt: str, image_urls: list[str]) -> ClaudeResult:
     run_dir = Path(tempfile.gettempdir()) / "gogig-ai-detections" / uuid.uuid4().hex
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -71,61 +146,35 @@ def run_claude(prompt: str, image_urls: list[str]) -> ClaudeResult:
         image_paths = _download_images(image_urls, run_dir)
         full_prompt = _build_prompt(prompt, image_paths)
 
-        cmd = [
-            settings.claude_bin,
-            "-p",
-            full_prompt,
-            "--output-format",
-            "json",
-            "--permission-mode",
-            "bypassPermissions",
-            "--allowedTools",
-            "Read",
-        ]
-        if image_paths:
-            cmd += ["--add-dir", str(run_dir)]
-        if settings.claude_model:
-            cmd += ["--model", settings.claude_model]
-
+        db = new_session()
         try:
-            proc = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=settings.claude_timeout_seconds,
-                check=False,
-            )
-        except subprocess.TimeoutExpired as e:
-            raise ClaudeRunError(
-                "timeout", f"claude did not finish within {settings.claude_timeout_seconds}s"
-            ) from e
+            candidates = list_claude_account_binaries(db)
+        finally:
+            db.close()
 
-        # claude exits 1 even on a well-formed `is_error: true` JSON result
-        # (e.g. "Not logged in"), so the real reason lives on stdout — parse
-        # it before trusting the exit code at all. Only a genuinely empty or
-        # non-JSON stdout (crash before producing output) falls back to the
-        # bare exit-code/stderr error below.
-        try:
-            payload = json.loads(proc.stdout)
-        except json.JSONDecodeError as e:
-            if proc.returncode != 0:
-                raise ClaudeRunError(
-                    "claude_exit_nonzero",
-                    f"claude exited {proc.returncode}: {(proc.stderr or proc.stdout)[:2000]}",
-                ) from e
-            raise ClaudeRunError(
-                "invalid_json_output", f"Could not parse claude's output: {e}"
-            ) from e
+        last_error: ClaudeRunError | None = None
+        for i, claude_bin in enumerate(candidates):
+            try:
+                return _run_once(claude_bin, full_prompt, run_dir, image_paths)
+            except ClaudeRunError as e:
+                last_error = e
+                remaining = candidates[i + 1:]
+                logger.warning(
+                    "Claude account '%s' failed (%s): %s -- %s",
+                    claude_bin, e.error_type, e,
+                    f"falling back to {remaining}" if remaining else "no more accounts to try",
+                )
+                send_alert(
+                    "claude_runner",
+                    f"Claude account '{claude_bin}' failed: {e}",
+                    errorType=e.error_type,
+                    account=claude_bin,
+                    fallbackAccounts=", ".join(remaining) or "none",
+                )
 
-        if payload.get("is_error"):
-            raise ClaudeRunError(
-                "claude_reported_error", str(payload.get("result") or payload)
-            )
-
-        return ClaudeResult(
-            response=payload.get("result", ""),
-            duration_ms=payload.get("duration_ms"),
-            raw=payload,
-        )
+        # Every candidate failed -- last_error is always set here since
+        # candidates is never empty (list_claude_account_binaries falls back
+        # to [settings.claude_bin] at minimum).
+        raise last_error
     finally:
         shutil.rmtree(run_dir, ignore_errors=True)

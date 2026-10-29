@@ -14,6 +14,7 @@ from app.core.auth import require_permission
 from app.core.db import get_db, new_session
 from app.schemas import AnalyzeAccepted, AnalyzeRequest
 from app.services.claude_runner import ClaudeRunError, run_claude
+from app.services.qwen_runner import run_qwen
 from app.services.response_parser import parse_response
 from app.services.task_action_results import fetch_task_gig_id, task_exists, upsert_result
 
@@ -100,7 +101,8 @@ def _process_analysis(
 )
 def analyze(req: AnalyzeRequest, background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
     if not task_exists(db, req.taskId):
-        raise HTTPException(status_code=404, detail=f"Task {req.taskId} not found")
+        raise HTTPException(
+            status_code=404, detail=f"Task {req.taskId} not found")
     gig_id = fetch_task_gig_id(db, req.taskId)
 
     background_tasks.add_task(
