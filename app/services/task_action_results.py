@@ -21,6 +21,10 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.core.settings import ACTION_NAME, PROPERTY_NAME
+from app.services.validation_reason_api import (
+    ValidationReasonApiError,
+    apply_validation_reasons,
+)
 
 logger = logging.getLogger("task_action_results")
 
@@ -141,26 +145,37 @@ def raise_validation_reasons(
     action_name: str,
     validation_codes: list[str],
 ) -> None:
-    """Raise a TaskValidationReason row for each validationCode, e.g. the
-    flags a propertyName's evaluator derived from its parsed response (see
+    """Raise one or more validationCodes against a task, e.g. the flags a
+    propertyName's evaluator derived from its parsed response (see
     validation_flags.py).
 
-    The ValidationReason catalog is pre-seeded, never grown dynamically —
-    same convention gogig-detections' own validationCode resolvers follow
-    (see docs/validation-reasons.sql here for the ones this service needs).
-    A code with no matching row is logged and skipped, not auto-created.
+    Resolves each validationCode to a reasonId from the pre-seeded
+    ValidationReason catalog (a plain read — never grown dynamically; a
+    code with no matching row is logged and skipped, not auto-created),
+    then POSTs the resolved reasonIds to gogig-api-nestjs' /applyTask
+    ValidationReasonsAndFlagging via validation_reason_api.py.
 
-    Keyed on TaskValidationReason's real unique index (taskId, reasonId,
-    gigId, typeName) via ON DUPLICATE KEY UPDATE, so re-raising the same
-    flag for the same row is a no-op rather than a duplicate insert.
-    typeName carries the same itemType the TaskActionResults row itself
-    has, and actionName disambiguates which pipeline raised it — together
-    they let a reviewer trace a flag straight back to the result row that
-    raised it.
+    This does NOT write TaskValidationReason directly — that row, and the
+    Tasks.isAnswerValid/isWarned/taskValidation flags it drives, belong to
+    the backend, which applies GigDetails.validationConfig's severity rules
+    (error/warn/info) in one transaction. Writing the row from here instead
+    would skip that severity resolution entirely and leave
+    Tasks.taskValidation never updated (see validation_reason_api.py's
+    module docstring). A missing gig_id or an API failure is logged and
+    swallowed, same as everywhere else in this flow a Slack-alertable
+    failure must never roll back a result that already committed.
     """
     if not validation_codes:
         return
 
+    if not gig_id:
+        logger.warning(
+            "task=%s has no gigId, cannot raise validation reasons %s",
+            task_id, validation_codes,
+        )
+        return
+
+    reason_ids = []
     for code in validation_codes:
         reason_id = db.execute(
             text("SELECT reasonId FROM ValidationReason WHERE validationCode = :c LIMIT 1"),
@@ -172,14 +187,17 @@ def raise_validation_reasons(
                 code, task_id,
             )
             continue
+        reason_ids.append(reason_id)
 
-        db.execute(
-            text(
-                "INSERT INTO TaskValidationReason (taskId, reasonId, gigId, typeName, actionName)"
-                " VALUES (:t, :r, :g, :i, :a)"
-                " ON DUPLICATE KEY UPDATE updatedAt = CURRENT_TIMESTAMP"
-            ),
-            {"t": task_id, "r": reason_id, "g": gig_id or "", "i": item_type, "a": action_name},
+    if not reason_ids:
+        return
+
+    try:
+        apply_validation_reasons(
+            gig_id, task_id, reason_ids, type_name=item_type, action_name=action_name
         )
-
-    db.commit()
+    except ValidationReasonApiError:
+        logger.exception(
+            "failed to apply validation reasons task=%s gig=%s codes=%s",
+            task_id, gig_id, validation_codes,
+        )

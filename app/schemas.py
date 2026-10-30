@@ -14,6 +14,14 @@ class AnalyzeRequest(BaseModel):
     # name so an older caller that doesn't send this still behaves exactly
     # as before.
     propertyName: str = PROPERTY_NAME
+    # The item_type each entry of imageUrls came from, same order/length --
+    # when a propertyName bundles several item_types' photos into one call,
+    # Claude still gives one combined answer, but this lets resultMetadata
+    # pair each image with the item_type it came from, so a reviewer can
+    # tell which photos fed it. Empty (or mismatched length vs imageUrls)
+    # falls back to not pairing -- the single-image case, where itemType
+    # above already says which photo it was.
+    itemTypes: list[str] = []
 
 
 class AnalyzeAccepted(BaseModel):

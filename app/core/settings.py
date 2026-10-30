@@ -53,6 +53,18 @@ class Settings(BaseSettings):
         default=30, alias="IMAGE_DOWNLOAD_TIMEOUT_SECONDS", gt=0
     )
 
+    # Client for gogig-api-nestjs POST /applyTaskValidationReasonsAndFlagging
+    # (app/services/validation_reason_api.py) -- the backend, not this
+    # service, owns TaskValidationReason rows and the Tasks.isAnswerValid/
+    # isWarned/taskValidation flags they drive (it applies GigDetails.
+    # validationConfig's severity rules in one place). Same shared secret
+    # gogig-detections' own validation_reason_api.py uses to call the same
+    # endpoint -- GOGIG_API_SERVICE_KEY is deliberately not
+    # GOGIG_AI_SERVICE_API_KEY above: that one is the key THIS service
+    # accepts; this one is sent the other way, to the main backend.
+    gogig_api_base_url: str | None = Field(default=None, alias="GOGIG_API_BASE_URL")
+    gogig_api_service_key: str | None = Field(default=None, alias="GOGIG_API_SERVICE_KEY")
+
     # Auth — mirrors gogig-detections' app/auth.py: a static service key
     # (full access, no permission check) or a JWT whose `permissions` claim
     # must contain the route's required permission. Both required: a request

@@ -33,18 +33,32 @@ ANALYZE_PERMISSION = "ai:analyze"
 
 def _process_analysis(
     task_id: str, item_type: str, prompt: str, image_urls: list[str], gig_id: str | None,
-    property_name: str,
+    property_name: str, item_types: list[str],
 ) -> None:
-    """Writes exactly once, with a terminal status — no pending/running
-    placeholder row. success: propertyResult="analysed", resultMetadata
-    holds the actual response. no_result/failed: propertyResult stays NULL.
+    """Writes exactly once per call, with a terminal status — no
+    pending/running placeholder row. success: propertyResult="analysed".
+    no_result/failed: propertyResult stays NULL.
 
     property_name: which TaskActionResults.propertyName this result belongs
     under (findLeads, wallPaintingAnalysis, ... or the default "aiAnalysis")
     — part of the row's unique key alongside itemType, so a task with
     several analyses configured gets a separate row per analysis instead of
-    colliding on one."""
+    colliding on one.
+
+    item_types: non-empty only when this call is one piece of a propertyName
+    that bundles several item_types (see gogig-detections' actions.py,
+    which dispatches one /analyze call PER item_type in that case, all
+    sharing the same itemType="multiple_image_type"/propertyName so they
+    land on the SAME row). Each piece gets its OWN distinct Claude response
+    — not one combined answer — merged (not replaced) into
+    resultMetadata.responses[item_type] so sibling calls accumulate instead
+    of clobbering each other; see the MULTIPLE_ITEM_TYPE branch below.
+    Empty item_types is the ordinary single-image case, unchanged from
+    before: one flat `response` key, replace_metadata=True."""
     db = new_session()
+    is_bundle_piece = len(item_types) == 1
+    response_key = item_types[0] if is_bundle_piece else None
+
     try:
         try:
             result = run_claude(prompt, image_urls)
@@ -57,7 +71,7 @@ def _process_analysis(
                 status="failed",
                 property_result=None,
                 error_type=e.error_type,
-                error_text=str(e)[:255],
+                error_text=(f"[{response_key}] {e}" if response_key else str(e))[:255],
                 gig_id=gig_id,
             )
             return
@@ -71,7 +85,7 @@ def _process_analysis(
                 status="failed",
                 property_result=None,
                 error_type=type(e).__name__,
-                error_text=str(e)[:255],
+                error_text=(f"[{response_key}] {e}" if response_key else str(e))[:255],
                 gig_id=gig_id,
             )
             return
@@ -92,11 +106,35 @@ def _process_analysis(
 
         parsed_response = parse_response(result.response)
 
-        # Only propertyNames with a flag evaluator (wallPaintingAnalysis
-        # today — see validation_flags.py) get manualProcess touched at
-        # all; every other property's manualProcess is left alone.
+        # The flag evaluator sees THIS call's own response -- for a bundle
+        # piece, that's one image's answer, not a combined one, so flags
+        # (and the validationCode they raise) are specific to that photo.
         flags = evaluate_flags(property_name, parsed_response)
-        manual_process = (1 if flags else 0) if has_evaluator(property_name) else None
+
+        if is_bundle_piece:
+            result_metadata = {
+                "responses": {
+                    response_key: {
+                        "response": parsed_response,
+                        "durationMs": result.duration_ms,
+                        "imageUrl": image_urls[0] if image_urls else None,
+                    }
+                }
+            }
+            # Only ever SET manualProcess=1 here, never reset to 0: a clean
+            # result for one photo in the bundle must not un-flag a sibling
+            # photo's earlier issue on the same row.
+            manual_process = 1 if (flags and has_evaluator(property_name)) else None
+        else:
+            result_metadata = {
+                "response": parsed_response,
+                "durationMs": result.duration_ms,
+                "imageUrls": image_urls,
+            }
+            # Only propertyNames with a flag evaluator (wallPaintingAnalysis
+            # today — see validation_flags.py) get manualProcess touched at
+            # all; every other property's manualProcess is left alone.
+            manual_process = (1 if flags else 0) if has_evaluator(property_name) else None
 
         upsert_result(
             db,
@@ -105,19 +143,17 @@ def _process_analysis(
             property_name=property_name,
             status="success",
             property_result="analysed",
-            result_metadata={
-                "response": parsed_response,
-                "durationMs": result.duration_ms,
-                "imageUrls": image_urls,
-            },
-            replace_metadata=True,
+            result_metadata=result_metadata,
+            replace_metadata=not is_bundle_piece,
             duration_ms=result.duration_ms,
             gig_id=gig_id,
             manual_process=manual_process,
         )
 
         if flags:
-            raise_validation_reasons(db, task_id, gig_id, item_type, "ai_analysis", flags)
+            raise_validation_reasons(
+                db, task_id, gig_id, response_key or item_type, "ai_analysis", flags
+            )
     finally:
         db.close()
 
@@ -142,6 +178,7 @@ def analyze(req: AnalyzeRequest, background_tasks: BackgroundTasks, db: Session 
         [str(u) for u in req.imageUrls],
         gig_id,
         req.propertyName,
+        req.itemTypes,
     )
 
     return AnalyzeAccepted(taskId=req.taskId, itemType=req.itemType)

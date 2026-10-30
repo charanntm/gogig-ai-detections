@@ -7,16 +7,19 @@ FLAG_EVALUATORS the same way to extend this.
 
 Three flags, each mapping to something a reviewer would act on
 differently -- wrong campaign ran vs. right campaign in a bad spot vs.
-workmanship/uncertain:
+workmanship/uncertain. Catalog codes (renamed from the original
+wallPainting*Issue spelling -- these three strings must always match the
+live ValidationReason.validationCode rows exactly):
 
-  wallPaintingBrandIssue      -- target brand missing, wrong, or unreadable
-  wallPaintingVisibilityIssue -- poor real-world visibility/placement/obstruction
-  wallPaintingQualityIssue    -- poor/incomplete paint job, or the model
-                                  couldn't confidently verify compliance at all
+  brandComplianceIssue -- target brand missing, wrong, or unreadable
+  roadVisibilityIssue  -- poor real-world visibility/placement/obstruction
+  paintingQualityIssue -- poor/incomplete paint job, or the model couldn't
+                           confidently verify compliance at all
 
-validationCode strings here must exist in the ValidationReason catalog
-before raise_validation_reasons() can do anything with them -- see
-docs/validation-reasons.sql.
+raise_validation_reasons() resolves each of these against the catalog and
+POSTs them to gogig-api-nestjs, which applies GigDetails.validationConfig's
+severity (error/warn/info) and updates Tasks.taskValidation accordingly --
+a code with no entry in validationConfig is skipped server-side, not here.
 """
 from __future__ import annotations
 
@@ -38,20 +41,20 @@ def _wall_painting_flags(response: dict) -> list[str]:
         or response.get("brand_correct") is False
         or response.get("brand_visible") is False
     ):
-        flags.append("wallPaintingBrandIssue")
+        flags.append("brandComplianceIssue")
 
     if (
         response.get("highway_visibility") in ("poor", "not_determinable")
         or response.get("placement") in ("incorrect", "not_determinable")
         or response.get("obstruction_present") is True
     ):
-        flags.append("wallPaintingVisibilityIssue")
+        flags.append("roadVisibilityIssue")
 
     if (
         response.get("painting_quality") in ("poor", "incomplete")
         or response.get("overall_result") in ("fail", "uncertain")
     ):
-        flags.append("wallPaintingQualityIssue")
+        flags.append("paintingQualityIssue")
 
     return flags
 
