@@ -43,10 +43,15 @@ def _wall_painting_flags(response: dict) -> list[str]:
     ):
         flags.append("brandComplianceIssue")
 
+
+    obstruction_matters = response.get("obstruction_affects_visibility")
+    if obstruction_matters is None:
+        obstruction_matters = response.get("obstruction_present")
+
     if (
         response.get("highway_visibility") in ("poor", "not_determinable")
         or response.get("placement") in ("incorrect", "not_determinable")
-        or response.get("obstruction_present") is True
+        or obstruction_matters is True
     ):
         flags.append("roadVisibilityIssue")
 
