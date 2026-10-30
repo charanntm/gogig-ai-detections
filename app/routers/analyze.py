@@ -16,7 +16,13 @@ from app.schemas import AnalyzeAccepted, AnalyzeRequest
 from app.services.claude_runner import ClaudeRunError, run_claude
 from app.services.qwen_runner import run_qwen
 from app.services.response_parser import parse_response
-from app.services.task_action_results import fetch_task_gig_id, task_exists, upsert_result
+from app.services.task_action_results import (
+    fetch_task_gig_id,
+    raise_validation_reasons,
+    task_exists,
+    upsert_result,
+)
+from app.services.validation_flags import evaluate_flags, has_evaluator
 
 logger = logging.getLogger("analyze_router")
 
@@ -84,6 +90,14 @@ def _process_analysis(
             )
             return
 
+        parsed_response = parse_response(result.response)
+
+        # Only propertyNames with a flag evaluator (wallPaintingAnalysis
+        # today — see validation_flags.py) get manualProcess touched at
+        # all; every other property's manualProcess is left alone.
+        flags = evaluate_flags(property_name, parsed_response)
+        manual_process = (1 if flags else 0) if has_evaluator(property_name) else None
+
         upsert_result(
             db,
             task_id,
@@ -92,14 +106,18 @@ def _process_analysis(
             status="success",
             property_result="analysed",
             result_metadata={
-                "response": parse_response(result.response),
+                "response": parsed_response,
                 "durationMs": result.duration_ms,
                 "imageUrls": image_urls,
             },
             replace_metadata=True,
             duration_ms=result.duration_ms,
             gig_id=gig_id,
+            manual_process=manual_process,
         )
+
+        if flags:
+            raise_validation_reasons(db, task_id, gig_id, item_type, "ai_analysis", flags)
     finally:
         db.close()
 

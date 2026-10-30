@@ -4,7 +4,7 @@ INSERT ... ON DUPLICATE KEY UPDATE shape, same (taskId, itemType, propertyName)
 unique key (uxUnit — actionName is a plain FK'd column, not part of the key
 itself), same JSON_MERGE_PATCH-by-default resultMetadata.
 
-propertyName is per-call, not fixed: a gig's GigDetails.aiAnalysisConfig can
+propertyName is per-call, not fixed: a gig's GigDetails.propertyNameConfig can
 name several distinct analyses (findLeads, wallPaintingAnalysis, ...) on one
 task, each dispatched as its own /analyze request carrying its own
 propertyName (see app/schemas.py's AnalyzeRequest) — each needs its own row,
@@ -15,11 +15,14 @@ one.
 from __future__ import annotations
 
 import json
+import logging
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.core.settings import ACTION_NAME, PROPERTY_NAME
+
+logger = logging.getLogger("task_action_results")
 
 UNSET = object()
 
@@ -56,9 +59,16 @@ def upsert_result(
     error_text: str | None = None,
     duration_ms: int | None = None,
     gig_id: str | None = None,
+    manual_process: int | None = None,
 ) -> None:
     """Only the fields actually passed are written — pass `reason=None`
-    explicitly to clear a stale value, or leave it out to not touch it."""
+    explicitly to clear a stale value, or leave it out to not touch it.
+
+    manual_process: queue this row for manual review (TaskActionResults.
+    manualProcess) — e.g. set by a propertyName's validation-flag evaluator
+    (see validation_flags.py) when the parsed response trips one of its
+    flags. Left untouched (not written) when None, same UNSET-style
+    semantics as the other optional fields above."""
     fields: dict = {}
     if status is not UNSET:
         fields["status"] = status
@@ -68,6 +78,8 @@ def upsert_result(
         fields["reason"] = reason
     if result_metadata:
         fields["resultMetadata"] = result_metadata
+    if manual_process is not None:
+        fields["manualProcess"] = manual_process
     if status == "failed":
         fields["errorType"] = error_type
         fields["errorText"] = error_text
@@ -118,4 +130,56 @@ def upsert_result(
         ),
         params,
     )
+    db.commit()
+
+
+def raise_validation_reasons(
+    db: Session,
+    task_id: str,
+    gig_id: str | None,
+    item_type: str,
+    action_name: str,
+    validation_codes: list[str],
+) -> None:
+    """Raise a TaskValidationReason row for each validationCode, e.g. the
+    flags a propertyName's evaluator derived from its parsed response (see
+    validation_flags.py).
+
+    The ValidationReason catalog is pre-seeded, never grown dynamically —
+    same convention gogig-detections' own validationCode resolvers follow
+    (see docs/validation-reasons.sql here for the ones this service needs).
+    A code with no matching row is logged and skipped, not auto-created.
+
+    Keyed on TaskValidationReason's real unique index (taskId, reasonId,
+    gigId, typeName) via ON DUPLICATE KEY UPDATE, so re-raising the same
+    flag for the same row is a no-op rather than a duplicate insert.
+    typeName carries the same itemType the TaskActionResults row itself
+    has, and actionName disambiguates which pipeline raised it — together
+    they let a reviewer trace a flag straight back to the result row that
+    raised it.
+    """
+    if not validation_codes:
+        return
+
+    for code in validation_codes:
+        reason_id = db.execute(
+            text("SELECT reasonId FROM ValidationReason WHERE validationCode = :c LIMIT 1"),
+            {"c": code},
+        ).scalar()
+        if reason_id is None:
+            logger.warning(
+                "validationCode=%s not in ValidationReason catalog, skipping (task=%s)",
+                code, task_id,
+            )
+            continue
+
+        db.execute(
+            text(
+                "INSERT INTO TaskValidationReason (taskId, reasonId, gigId, typeName, actionName)"
+                " VALUES (:t, :r, :g, :i, :a)"
+                " ON DUPLICATE KEY UPDATE updatedAt = CURRENT_TIMESTAMP"
+            ),
+            {"t": task_id, "r": reason_id, "g": gig_id or "", "i": item_type, "a": action_name},
+        )
+
     db.commit()
