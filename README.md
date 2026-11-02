@@ -47,6 +47,29 @@ The request never waits for Claude — it's a fire-and-forget call. There's no
 `pending`/`running` placeholder row either; the first (and only) row written
 for a task is already the final outcome.
 
+### Re-running a task
+
+`POST /analyze` for a task that already has an `ai_analysis` result is a
+re-run, and it starts clean. Before Claude is invoked, the job clears
+everything the previous run of that `propertyName` flagged on the task:
+
+- the `TaskValidationReason` rows for every code that property's evaluator can
+  raise (`brandComplianceIssue`, `roadVisibilityIssue`, `obstructionPresent`,
+  `paintingQualityIssue` for `wallPaintingAnalysis`), sent to gogig-api-nestjs
+  as `clearReasons` so it also recomputes `Tasks.isAnswerValid` / `isWarned` /
+  `taskValidation` from whatever reasons remain;
+- `TaskActionResults.manualProcess` on that property's row, back to `0`.
+
+The fresh result then raises only its own flags. A re-run that comes back clean
+leaves the task un-flagged; one that still finds issues re-flags it. Property
+names without a flag evaluator (e.g. `findLeads`) never had flags, so nothing
+is touched for them. A task that carries no flags makes no backend call.
+
+For a bundled `propertyName` (several item types on one row), the clear is
+per task, not per item type, since a bundle always re-runs all its pieces
+together. Each piece then computes `manualProcess` from every piece's answer
+on the shared row, so the row is un-flagged only once all of them are clean.
+
 ### Watching what's in flight
 
 Because the DB only ever sees the final row, the service keeps an in-memory

@@ -17,13 +17,14 @@ from __future__ import annotations
 import json
 import logging
 
-from sqlalchemy import text
+from sqlalchemy import bindparam, text
 from sqlalchemy.orm import Session
 
 from app.core.settings import ACTION_NAME, PROPERTY_NAME
 from app.services.validation_reason_api import (
     ValidationReasonApiError,
     apply_validation_reasons,
+    clear_validation_reasons,
 )
 
 logger = logging.getLogger("task_action_results")
@@ -64,6 +65,8 @@ def upsert_result(
     duration_ms: int | None = None,
     gig_id: str | None = None,
     manual_process: int | None = None,
+    count_attempt: bool = False,
+    run_started_ms: int | None = None,
 ) -> None:
     """Only the fields actually passed are written — pass `reason=None`
     explicitly to clear a stale value, or leave it out to not touch it.
@@ -72,7 +75,29 @@ def upsert_result(
     manualProcess) — e.g. set by a propertyName's validation-flag evaluator
     (see validation_flags.py) when the parsed response trips one of its
     flags. Left untouched (not written) when None, same UNSET-style
-    semantics as the other optional fields above."""
+    semantics as the other optional fields above.
+
+    count_attempt: mirrors gogig-detections' task_action_results._upsert --
+    bumps TaskActionResults.attempts by one (capped at 255) via a SQL
+    expression, so a concurrent writer's increment is never lost to a
+    stale read-modify-write. This service has no retry/backoff subsystem
+    of its own (ai_analysis's one /analyze call either lands a terminal
+    status or doesn't -- there's no internal retry), so unlike
+    gogig-detections' streak-reset semantics, attempts here is a plain
+    "how many times has this propertyName been run for this task"
+    counter: every terminal write counts, success or failure alike, and
+    a clean re-run never resets it back down.
+
+    run_started_ms: epoch-ms this run started (NOT when the write lands --
+    Claude can take a while) -- written to TaskActionResults.lastRunAt so
+    the ops dashboards that already read it (gogig-detections'
+    action_review/dashboard) show real data for ai_analysis rows instead
+    of it sitting NULL forever.
+
+    Every caller in app/routers/analyze.py passes both of these on its one
+    terminal upsert_result() call per request, so attempts advances by
+    exactly one per /analyze run -- never zero (silently untracked) or
+    more than one (double-counted)."""
     fields: dict = {}
     if status is not UNSET:
         fields["status"] = status
@@ -126,6 +151,16 @@ def upsert_result(
             vals.append(f":{name}")
             params[name] = value
             sets.append(f"{name} = new.{name}")
+
+    if count_attempt:
+        cols.append("attempts")
+        vals.append("1")
+        sets.append("attempts = LEAST(TaskActionResults.attempts + 1, 255)")
+    if run_started_ms is not None:
+        cols.append("lastRunAt")
+        vals.append("FROM_UNIXTIME(:started / 1000)")
+        params["started"] = run_started_ms
+        sets.append("lastRunAt = new.lastRunAt")
 
     db.execute(
         text(
@@ -201,3 +236,116 @@ def raise_validation_reasons(
             "failed to apply validation reasons task=%s gig=%s codes=%s",
             task_id, gig_id, validation_codes,
         )
+
+
+def clear_previous_flags(
+    db: Session,
+    task_id: str,
+    gig_id: str | None,
+    property_name: str,
+    validation_codes: tuple[str, ...] | list[str],
+) -> None:
+    """Re-run hygiene: before a fresh ai_analysis run, drop everything the
+    LAST run of this propertyName flagged on the task, so the new result
+    starts from a clean slate instead of stale flags surviving a run that
+    comes back clean.
+
+    Two things get cleared:
+
+      1. TaskValidationReason rows for `validation_codes` (every code this
+         propertyName's evaluator can raise -- see validation_flags.
+         FLAG_CODES). Done through the backend's `clearReasons` mode, never
+         a direct DELETE: the backend owns those rows and the Tasks.
+         isAnswerValid/isWarned/taskValidation flags they drive, and
+         recomputes them from what remains in the same transaction. Only
+         codes the task actually carries right now are sent (a read-only
+         lookup first), so a task that was never flagged costs no API call.
+
+      2. TaskActionResults.manualProcess on this propertyName's row, back
+         to 0. UPDATE only -- never inserts: there is deliberately no
+         pending/running placeholder row (see the module docstring), so a
+         first run with no row yet simply touches nothing.
+
+    Scope note: TaskValidationReason's key is (taskId, reasonId), so a
+    bundled propertyName (several item_types sharing one row, each
+    dispatched as its own /analyze call) clears the task's reasons as a
+    whole, not per item_type. That's fine because a bundle always re-runs
+    all its pieces together; each piece then re-raises its own flags.
+
+    Failures here are logged and swallowed, same as raise_validation_reasons:
+    a clear that didn't go through must never stop the analysis itself.
+    """
+    reset_manual_process(db, task_id, property_name)
+
+    if not validation_codes:
+        return
+    if not gig_id:
+        logger.warning(
+            "task=%s has no gigId, cannot clear validation reasons %s",
+            task_id, list(validation_codes),
+        )
+        return
+
+    rows = db.execute(
+        text(
+            "SELECT tvr.reasonId, vr.validationCode"
+            " FROM TaskValidationReason tvr"
+            " JOIN ValidationReason vr ON vr.reasonId = tvr.reasonId"
+            " WHERE tvr.taskId = :t AND vr.validationCode IN :codes"
+        ).bindparams(bindparam("codes", expanding=True)),
+        {"t": task_id, "codes": list(validation_codes)},
+    ).all()
+    if not rows:
+        return
+
+    reason_ids = [r[0] for r in rows]
+    try:
+        clear_validation_reasons(gig_id, task_id, reason_ids)
+        logger.info(
+            "task=%s cleared previous %s flags before re-run: %s",
+            task_id, property_name, [r[1] for r in rows],
+        )
+    except ValidationReasonApiError:
+        logger.exception(
+            "failed to clear previous validation reasons task=%s gig=%s codes=%s",
+            task_id, gig_id, [r[1] for r in rows],
+        )
+
+
+def reset_manual_process(db: Session, task_id: str, property_name: str) -> None:
+    """manualProcess back to 0 on this task's existing ai_analysis row for
+    `property_name` (any itemType). UPDATE only; no row, nothing happens."""
+    db.execute(
+        text(
+            "UPDATE TaskActionResults SET manualProcess = 0"
+            " WHERE taskId = :t AND actionName = :a AND propertyName = :p"
+            " AND manualProcess IS NOT NULL AND manualProcess <> 0"
+        ),
+        {"t": task_id, "a": ACTION_NAME, "p": property_name},
+    )
+    db.commit()
+
+
+def fetch_bundle_responses(
+    db: Session, task_id: str, item_type: str, property_name: str
+) -> dict:
+    """The `responses` map already merged into a bundled propertyName's
+    row (item_type -> {response, durationMs, imageUrl}), or {} when the
+    row doesn't exist yet / holds no bundle. Lets a bundle piece compute
+    manualProcess from EVERY piece's answer rather than only its own."""
+    raw = db.execute(
+        text(
+            "SELECT resultMetadata FROM TaskActionResults"
+            " WHERE taskId = :t AND actionName = :a AND itemType = :i AND propertyName = :p"
+        ),
+        {"t": task_id, "a": ACTION_NAME, "i": item_type, "p": property_name},
+    ).scalar()
+    if not raw:
+        return {}
+    if isinstance(raw, (bytes, str)):
+        try:
+            raw = json.loads(raw)
+        except (json.JSONDecodeError, ValueError):
+            return {}
+    responses = raw.get("responses") if isinstance(raw, dict) else None
+    return responses if isinstance(responses, dict) else {}

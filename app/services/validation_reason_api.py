@@ -38,6 +38,20 @@ class ValidationReasonApiError(RuntimeError):
         self.body = body
 
 
+def clear_validation_reasons(gig_id: str, task_id: str, reason_ids: list[str]) -> dict:
+    """Remove the given reasonIds from one task (the endpoint's `clearReasons`
+    mode). The backend deletes those TaskValidationReason rows and recomputes
+    the task's isAnswerValid / isWarned / taskValidation from whatever reasons
+    remain -- so this is also what un-flags a task whose last run flagged it.
+    A reasonId the task doesn't carry is a no-op server-side (idempotent).
+    Raises ValidationReasonApiError on failure."""
+    if not gig_id:
+        raise ValidationReasonApiError("gig_id is required")
+    if not reason_ids:
+        return {}
+    return _post({"gigId": gig_id, "Tasks": [{"id": task_id, "clearReasons": reason_ids}]})
+
+
 def apply_validation_reasons(
     gig_id: str,
     task_id: str,
@@ -59,13 +73,6 @@ def apply_validation_reasons(
     if not reason_ids:
         return {}
 
-    base = settings.gogig_api_base_url
-    key = settings.gogig_api_service_key
-    if not base:
-        raise ValidationReasonApiError("GOGIG_API_BASE_URL is not set")
-    if not key:
-        raise ValidationReasonApiError("GOGIG_API_SERVICE_KEY is not set")
-
     metadata = {}
     if type_name:
         metadata["typeName"] = type_name
@@ -79,7 +86,16 @@ def apply_validation_reasons(
             entry["metadata"] = metadata
         reasons.append(entry)
 
-    payload = {"gigId": gig_id, "Tasks": [{"id": task_id, "reasons": reasons}]}
+    return _post({"gigId": gig_id, "Tasks": [{"id": task_id, "reasons": reasons}]})
+
+
+def _post(payload: dict) -> dict:
+    base = settings.gogig_api_base_url
+    key = settings.gogig_api_service_key
+    if not base:
+        raise ValidationReasonApiError("GOGIG_API_BASE_URL is not set")
+    if not key:
+        raise ValidationReasonApiError("GOGIG_API_SERVICE_KEY is not set")
     url = f"{base}{PATH}"
 
     try:

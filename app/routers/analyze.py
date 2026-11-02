@@ -6,6 +6,7 @@ and app/services/claude_runner.py for the two halves of this).
 from __future__ import annotations
 
 import logging
+import time
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
@@ -18,12 +19,14 @@ from app.services.job_registry import registry
 from app.services.qwen_runner import run_qwen
 from app.services.response_parser import parse_response
 from app.services.task_action_results import (
+    clear_previous_flags,
+    fetch_bundle_responses,
     fetch_task_gig_id,
     raise_validation_reasons,
     task_exists,
     upsert_result,
 )
-from app.services.validation_flags import evaluate_flags, has_evaluator
+from app.services.validation_flags import evaluate_flags, flag_codes_for, has_evaluator
 
 logger = logging.getLogger("analyze_router")
 
@@ -36,29 +39,7 @@ def _process_analysis(
     task_id: str, item_type: str, prompt: str, image_urls: list[str], gig_id: str | None,
     property_name: str, item_types: list[str], job_id: str,
 ) -> None:
-    """Writes exactly once per call, with a terminal status — no
-    pending/running placeholder row. success: propertyResult="analysed".
-    no_result/failed: propertyResult stays NULL.
-
-    property_name: which TaskActionResults.propertyName this result belongs
-    under (findLeads, wallPaintingAnalysis, ... or the default "aiAnalysis")
-    — part of the row's unique key alongside itemType, so a task with
-    several analyses configured gets a separate row per analysis instead of
-    colliding on one.
-
-    item_types: non-empty only when this call is one piece of a propertyName
-    that bundles several item_types (see gogig-detections' actions.py,
-    which dispatches one /analyze call PER item_type in that case, all
-    sharing the same itemType="multiple_image_type"/propertyName so they
-    land on the SAME row). Each piece gets its OWN distinct Claude response
-    — not one combined answer — merged (not replaced) into
-    resultMetadata.responses[item_type] so sibling calls accumulate instead
-    of clobbering each other; see the MULTIPLE_ITEM_TYPE branch below.
-    Empty item_types is the ordinary single-image case, unchanged from
-    before: one flat `response` key, replace_metadata=True.
-
-    job_id: handle into app/services/job_registry.py so GET /analyze/jobs
-    can report this call as running/finished while it's in flight."""
+    
     db = new_session()
     is_bundle_piece = len(item_types) == 1
     response_key = item_types[0] if is_bundle_piece else None
@@ -66,8 +47,20 @@ def _process_analysis(
     outcome = "failed"
     error_type: str | None = None
     error_text: str | None = None
+    # Captured once, before Claude runs -- not when the write lands -- so
+    # TaskActionResults.lastRunAt reflects when THIS run started, same as
+    # gogig-detections' run_started_ms. Also what every upsert_result() call
+    # below passes with count_attempt=True, so `attempts` advances by
+    # exactly one per /analyze run (see upsert_result's docstring).
+    run_started_ms = int(time.time() * 1000)
 
     try:
+        
+        if has_evaluator(property_name):
+            clear_previous_flags(
+                db, task_id, gig_id, property_name, flag_codes_for(property_name)
+            )
+
         try:
             result = run_claude(prompt, image_urls)
         except ClaudeRunError as e:
@@ -82,6 +75,8 @@ def _process_analysis(
                 error_type=e.error_type,
                 error_text=(f"[{response_key}] {e}" if response_key else str(e))[:255],
                 gig_id=gig_id,
+                count_attempt=True,
+                run_started_ms=run_started_ms,
             )
             return
         except Exception as e:  # noqa: BLE001 - must still land a terminal status
@@ -97,6 +92,8 @@ def _process_analysis(
                 error_type=type(e).__name__,
                 error_text=(f"[{response_key}] {e}" if response_key else str(e))[:255],
                 gig_id=gig_id,
+                count_attempt=True,
+                run_started_ms=run_started_ms,
             )
             return
 
@@ -112,6 +109,8 @@ def _process_analysis(
                 reason="empty_response",
                 duration_ms=result.duration_ms,
                 gig_id=gig_id,
+                count_attempt=True,
+                run_started_ms=run_started_ms,
             )
             return
 
@@ -132,10 +131,22 @@ def _process_analysis(
                     }
                 }
             }
-            # Only ever SET manualProcess=1 here, never reset to 0: a clean
-            # result for one photo in the bundle must not un-flag a sibling
-            # photo's earlier issue on the same row.
-            manual_process = 1 if (flags and has_evaluator(property_name)) else None
+            # manualProcess is decided from EVERY piece's answer on the
+            # shared row (the siblings already merged in + this one), not
+            # just this photo's: a clean result here must not un-flag a
+            # sibling photo's issue, and -- since clear_previous_flags()
+            # reset it to 0 before this run -- a bundle whose pieces all
+            # come back clean does end up un-flagged.
+            if has_evaluator(property_name):
+                merged = fetch_bundle_responses(db, task_id, item_type, property_name)
+                merged[response_key] = {"response": parsed_response}
+                manual_process = 1 if any(
+                    evaluate_flags(property_name, piece.get("response"))
+                    for piece in merged.values()
+                    if isinstance(piece, dict)
+                ) else 0
+            else:
+                manual_process = None
         else:
             result_metadata = {
                 "response": parsed_response,
@@ -159,6 +170,8 @@ def _process_analysis(
             duration_ms=result.duration_ms,
             gig_id=gig_id,
             manual_process=manual_process,
+            count_attempt=True,
+            run_started_ms=run_started_ms,
         )
 
         outcome = "success"

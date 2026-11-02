@@ -66,6 +66,27 @@ FLAG_EVALUATORS: dict[str, FlagEvaluator] = {
     WALL_PAINTING_ANALYSIS: _wall_painting_flags,
 }
 
+# Every validationCode an evaluator can raise, per propertyName. This is
+# what a re-run CLEARS before it starts (see task_action_results.
+# clear_previous_flags): a task's stale ai_analysis reasons from the last
+# run must not survive a fresh run that comes back clean. Keep in sync with
+# the codes each evaluator above appends -- a code missing here would never
+# be cleared on re-run.
+FLAG_CODES: dict[str, tuple[str, ...]] = {
+    WALL_PAINTING_ANALYSIS: (
+        "brandComplianceIssue",
+        "roadVisibilityIssue",
+        "obstructionPresent",
+        "paintingQualityIssue",
+    ),
+}
+
+
+def flag_codes_for(property_name: str) -> tuple[str, ...]:
+    """All validationCodes this propertyName's evaluator could ever raise
+    (so a re-run knows what to clear), or () when it has no evaluator."""
+    return FLAG_CODES.get(property_name, ())
+
 
 def has_evaluator(property_name: str) -> bool:
     """Whether this propertyName has a flag evaluator at all -- distinct
