@@ -53,6 +53,9 @@ def _wall_painting_flags(response: dict) -> list[str]:
     if response.get("obstruction_present") is True:
         flags.append("obstructionPresent")
 
+    if response.get('garbage_accumulation') is True:
+        flags.append('garbageNearBranding')
+
     if (
         response.get("painting_quality") in ("poor", "incomplete")
         or response.get("overall_result") in ("fail", "uncertain")

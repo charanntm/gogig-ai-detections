@@ -70,6 +70,18 @@ per task, not per item type, since a bundle always re-runs all its pieces
 together. Each piece then computes `manualProcess` from every piece's answer
 on the shared row, so the row is un-flagged only once all of them are clean.
 
+### Attempts and last-run time
+
+Every terminal write to a task's `ai_analysis` row (success, failure, or
+no-result) bumps `TaskActionResults.attempts` and sets `lastRunAt`, same
+columns gogig-detections' own ops dashboards already read for every other
+action. The increment is capped at this action's `Actions.maxAttempts` — read
+fresh from the database on each write, not hardcoded — so raising that column
+for `ai_analysis` (seeded at `1`, see `docs/ai-analysis-action.sql`) is all it
+takes to let a task's `attempts` climb past its first run. At the seeded
+value, `attempts` reads `1` after the first run and stays there through
+further re-runs.
+
 ### Watching what's in flight
 
 Because the DB only ever sees the final row, the service keeps an in-memory

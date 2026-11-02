@@ -31,6 +31,34 @@ logger = logging.getLogger("task_action_results")
 
 UNSET = object()
 
+# An actionName with no Actions row at all gets exactly one try -- no silent
+# unbounded growth just because the table hasn't caught up. Matches
+# gogig-detections' own _DEFAULT_MAX_ATTEMPTS; in practice unreachable here
+# since actionName is a NOT NULL FK into Actions (see docs/
+# ai-analysis-action.sql), so the row must already exist for any write to
+# land at all -- this is a defensive fallback, not the normal path.
+_DEFAULT_MAX_ATTEMPTS = 1
+
+
+def _max_attempts(db: Session, action_name: str) -> int:
+    """Actions.maxAttempts for this actionName -- the ceiling `attempts`
+    is capped at (see upsert_result's count_attempt). Queried fresh each
+    call, not cached: ops can raise ai_analysis's maxAttempts in the
+    Actions table (it's seeded at 1 -- see docs/ai-analysis-action.sql)
+    without a redeploy, same as gogig-detections' own
+    _action_retry_config does for its retry ceiling."""
+    row = db.execute(
+        text("SELECT maxAttempts FROM Actions WHERE actionName = :a"),
+        {"a": action_name},
+    ).first()
+    if row is None:
+        logger.warning(
+            "no Actions row for actionName=%s, defaulting maxAttempts=%d",
+            action_name, _DEFAULT_MAX_ATTEMPTS,
+        )
+        return _DEFAULT_MAX_ATTEMPTS
+    return int(row[0])
+
 
 def task_exists(db: Session, task_id: str) -> bool:
     row = db.execute(
@@ -78,15 +106,21 @@ def upsert_result(
     semantics as the other optional fields above.
 
     count_attempt: mirrors gogig-detections' task_action_results._upsert --
-    bumps TaskActionResults.attempts by one (capped at 255) via a SQL
-    expression, so a concurrent writer's increment is never lost to a
-    stale read-modify-write. This service has no retry/backoff subsystem
-    of its own (ai_analysis's one /analyze call either lands a terminal
-    status or doesn't -- there's no internal retry), so unlike
-    gogig-detections' streak-reset semantics, attempts here is a plain
-    "how many times has this propertyName been run for this task"
-    counter: every terminal write counts, success or failure alike, and
-    a clean re-run never resets it back down.
+    bumps TaskActionResults.attempts by one via a SQL expression, so a
+    concurrent writer's increment is never lost to a stale read-modify-
+    write, capped at this actionName's Actions.maxAttempts (looked up
+    fresh each call -- see _max_attempts) rather than a fixed ceiling, so
+    raising that column in the Actions table is all it takes to let a
+    task accumulate more tracked attempts. This service has no retry/
+    backoff subsystem of its own (ai_analysis's one /analyze call either
+    lands a terminal status or doesn't -- there's no internal retry), so
+    unlike gogig-detections' streak-reset semantics, attempts here is a
+    plain "how many times has this propertyName been run for this task"
+    counter, up to that cap: every terminal write counts, success or
+    failure alike, and a clean re-run never resets it back down. At
+    today's seeded maxAttempts=1 (docs/ai-analysis-action.sql) this means
+    attempts reads 1 after the first run and stays there through further
+    re-runs -- raise that column's value to track more.
 
     run_started_ms: epoch-ms this run started (NOT when the write lands --
     Claude can take a while) -- written to TaskActionResults.lastRunAt so
@@ -155,7 +189,8 @@ def upsert_result(
     if count_attempt:
         cols.append("attempts")
         vals.append("1")
-        sets.append("attempts = LEAST(TaskActionResults.attempts + 1, 255)")
+        params["maxAttempts"] = _max_attempts(db, ACTION_NAME)
+        sets.append("attempts = LEAST(TaskActionResults.attempts + 1, :maxAttempts)")
     if run_started_ms is not None:
         cols.append("lastRunAt")
         vals.append("FROM_UNIXTIME(:started / 1000)")
