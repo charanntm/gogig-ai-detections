@@ -58,7 +58,6 @@ def _wall_painting_flags(response: dict) -> list[str]:
 
     if (
         response.get("painting_quality") in ("poor", "incomplete")
-        or response.get("overall_result") in ("fail", "uncertain")
     ):
         flags.append("paintingQualityIssue")
 
