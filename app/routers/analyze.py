@@ -7,13 +7,14 @@ from __future__ import annotations
 
 import logging
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from app.core.auth import require_permission
 from app.core.db import get_db, new_session
-from app.schemas import AnalyzeAccepted, AnalyzeRequest
+from app.schemas import AnalyzeAccepted, AnalyzeRequest, JobsResponse
 from app.services.claude_runner import ClaudeRunError, run_claude
+from app.services.job_registry import registry
 from app.services.qwen_runner import run_qwen
 from app.services.response_parser import parse_response
 from app.services.task_action_results import (
@@ -33,7 +34,7 @@ ANALYZE_PERMISSION = "ai:analyze"
 
 def _process_analysis(
     task_id: str, item_type: str, prompt: str, image_urls: list[str], gig_id: str | None,
-    property_name: str, item_types: list[str],
+    property_name: str, item_types: list[str], job_id: str,
 ) -> None:
     """Writes exactly once per call, with a terminal status — no
     pending/running placeholder row. success: propertyResult="analysed".
@@ -54,15 +55,23 @@ def _process_analysis(
     resultMetadata.responses[item_type] so sibling calls accumulate instead
     of clobbering each other; see the MULTIPLE_ITEM_TYPE branch below.
     Empty item_types is the ordinary single-image case, unchanged from
-    before: one flat `response` key, replace_metadata=True."""
+    before: one flat `response` key, replace_metadata=True.
+
+    job_id: handle into app/services/job_registry.py so GET /analyze/jobs
+    can report this call as running/finished while it's in flight."""
     db = new_session()
     is_bundle_piece = len(item_types) == 1
     response_key = item_types[0] if is_bundle_piece else None
+    registry.mark_running(job_id)
+    outcome = "failed"
+    error_type: str | None = None
+    error_text: str | None = None
 
     try:
         try:
             result = run_claude(prompt, image_urls)
         except ClaudeRunError as e:
+            error_type, error_text = e.error_type, str(e)[:255]
             upsert_result(
                 db,
                 task_id,
@@ -77,6 +86,7 @@ def _process_analysis(
             return
         except Exception as e:  # noqa: BLE001 - must still land a terminal status
             logger.exception("task=%s unexpected error during claude analysis", task_id)
+            error_type, error_text = type(e).__name__, str(e)[:255]
             upsert_result(
                 db,
                 task_id,
@@ -91,6 +101,7 @@ def _process_analysis(
             return
 
         if not result.response or not result.response.strip():
+            outcome = "no_result"
             upsert_result(
                 db,
                 task_id,
@@ -150,12 +161,19 @@ def _process_analysis(
             manual_process=manual_process,
         )
 
+        outcome = "success"
+
         if flags:
             raise_validation_reasons(
                 db, task_id, gig_id, response_key or item_type, "ai_analysis", flags
             )
+    except Exception as e:  # noqa: BLE001 - keep the registry honest even if the DB write blew up
+        logger.exception("task=%s error after claude analysis", task_id)
+        outcome, error_type, error_text = "failed", type(e).__name__, str(e)[:255]
+        raise
     finally:
         db.close()
+        registry.mark_finished(job_id, outcome, error_type, error_text)
 
 
 @router.post(
@@ -170,6 +188,9 @@ def analyze(req: AnalyzeRequest, background_tasks: BackgroundTasks, db: Session 
             status_code=404, detail=f"Task {req.taskId} not found")
     gig_id = fetch_task_gig_id(db, req.taskId)
 
+    job_id = registry.add(
+        req.taskId, req.itemType, req.propertyName, req.itemTypes, len(req.imageUrls)
+    )
     background_tasks.add_task(
         _process_analysis,
         req.taskId,
@@ -179,6 +200,50 @@ def analyze(req: AnalyzeRequest, background_tasks: BackgroundTasks, db: Session 
         gig_id,
         req.propertyName,
         req.itemTypes,
+        job_id,
     )
 
-    return AnalyzeAccepted(taskId=req.taskId, itemType=req.itemType)
+    return AnalyzeAccepted(taskId=req.taskId, itemType=req.itemType, jobId=job_id)
+
+
+@router.get(
+    "/analyze/jobs",
+    response_model=JobsResponse,
+    dependencies=[Depends(require_permission(ANALYZE_PERMISSION))],
+)
+def list_jobs(
+    taskId: str | None = Query(default=None, description="Only jobs for this task"),
+    includeFinished: bool = Query(
+        default=False,
+        description="Also return recently finished jobs (kept ~15 min after completion)",
+    ),
+):
+    """What the background runner is working on right now.
+
+    In-memory and per-process: reflects the jobs accepted by THIS uvicorn
+    worker since it started (see app/services/job_registry.py). The
+    durable record of an analysis is still its TaskActionResults row."""
+    jobs = registry.list(task_id=taskId, include_finished=includeFinished)
+    return JobsResponse(
+        queued=sum(1 for j in jobs if j["state"] == "queued"),
+        running=sum(1 for j in jobs if j["state"] == "running"),
+        finished=sum(1 for j in jobs if j["state"] == "finished"),
+        jobs=jobs,
+    )
+
+
+@router.get(
+    "/analyze/jobs/{taskId}",
+    response_model=JobsResponse,
+    dependencies=[Depends(require_permission(ANALYZE_PERMISSION))],
+)
+def list_jobs_for_task(taskId: str, includeFinished: bool = Query(default=True)):
+    """Same as /analyze/jobs?taskId=..., defaulting to include finished jobs
+    since the usual question here is "did my task's analysis run yet?"."""
+    jobs = registry.list(task_id=taskId, include_finished=includeFinished)
+    return JobsResponse(
+        queued=sum(1 for j in jobs if j["state"] == "queued"),
+        running=sum(1 for j in jobs if j["state"] == "running"),
+        finished=sum(1 for j in jobs if j["state"] == "finished"),
+        jobs=jobs,
+    )

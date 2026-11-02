@@ -28,3 +28,31 @@ class AnalyzeAccepted(BaseModel):
     taskId: str
     itemType: str
     status: str = "pending"
+    # Handle for GET /analyze/jobs/{taskId} -- identifies THIS enqueue among
+    # several for the same task (a bundled propertyName fires one /analyze
+    # per item_type, all sharing the taskId).
+    jobId: str | None = None
+
+
+class JobInfo(BaseModel):
+    jobId: str
+    taskId: str
+    itemType: str
+    propertyName: str
+    itemTypes: list[str]
+    imageCount: int
+    state: str                      # queued | running | finished
+    outcome: str | None = None      # success | no_result | failed
+    errorType: str | None = None
+    errorText: str | None = None
+    queuedAt: float
+    startedAt: float | None = None
+    finishedAt: float | None = None
+    elapsedSeconds: float | None = None
+
+
+class JobsResponse(BaseModel):
+    queued: int
+    running: int
+    finished: int
+    jobs: list[JobInfo]

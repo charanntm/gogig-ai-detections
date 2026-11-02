@@ -47,6 +47,27 @@ The request never waits for Claude — it's a fire-and-forget call. There's no
 `pending`/`running` placeholder row either; the first (and only) row written
 for a task is already the final outcome.
 
+### Watching what's in flight
+
+Because the DB only ever sees the final row, the service keeps an in-memory
+registry of its background jobs so you can see what it's working on:
+
+```
+GET /analyze/jobs                     queued + running jobs right now
+GET /analyze/jobs?includeFinished=1   ...plus jobs finished in the last ~15 min
+GET /analyze/jobs/{taskId}            every job for one task (finished included)
+```
+
+Each `POST /analyze` 202 now also returns a `jobId` you can match against
+these lists. Job states are `queued` → `running` → `finished`, with
+`outcome` (`success` / `no_result` / `failed`) and `errorType`/`errorText`
+filled in once finished. Same auth as `/analyze` (`ai:analyze`).
+
+This registry is per-process: it only knows about jobs accepted by the uvicorn
+worker you're talking to, and it resets on restart. The service runs as a
+single worker today, so in practice that's everything — but if you ever scale
+to multiple workers, each will report only its own jobs.
+
 ### Auth
 
 Two ways to authenticate, same shape as `gogig-detections`' own auth:
@@ -79,9 +100,10 @@ app/
     db.py                       SQLAlchemy engine/session
     auth.py                     service key + per-route JWT permission check
   routers/
-    analyze.py                  POST /analyze + the background job
+    analyze.py                  POST /analyze, GET /analyze/jobs + the background job
   services/
     claude_runner.py            downloads images, runs headless claude
+    job_registry.py             in-memory queued/running/finished job tracker
     task_action_results.py      writes the TaskActionResults row
   schemas.py                    request/response models
 docs/
