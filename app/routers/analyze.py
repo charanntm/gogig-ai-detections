@@ -5,6 +5,7 @@ and app/services/claude_runner.py for the two halves of this).
 """
 from __future__ import annotations
 
+import contextlib
 import logging
 import time
 
@@ -15,6 +16,7 @@ from app.core.auth import require_permission
 from app.core.db import get_db, new_session
 from app.schemas import AnalyzeAccepted, AnalyzeRequest, JobsResponse
 from app.services.claude_runner import ClaudeRunError, run_claude
+from app.services.concurrency import analysis_slots
 from app.services.job_registry import registry
 from app.services.qwen_runner import run_qwen
 from app.services.response_parser import parse_response
@@ -35,158 +37,183 @@ router = APIRouter()
 ANALYZE_PERMISSION = "ai:analyze"
 
 
+@contextlib.contextmanager
+def _short_session():
+
+    db = new_session()
+    try:
+        yield db
+    finally:
+        db.close()
+
+
 def _process_analysis(
     task_id: str, item_type: str, prompt: str, image_urls: list[str], gig_id: str | None,
     property_name: str, item_types: list[str], job_id: str,
 ) -> None:
-    
-    db = new_session()
     is_bundle_piece = len(item_types) == 1
     response_key = item_types[0] if is_bundle_piece else None
-    registry.mark_running(job_id)
     outcome = "failed"
     error_type: str | None = None
     error_text: str | None = None
-    # Captured once, before Claude runs -- not when the write lands -- so
-    # TaskActionResults.lastRunAt reflects when THIS run started, same as
-    # gogig-detections' run_started_ms. Also what every upsert_result() call
-    # below passes with count_attempt=True, so `attempts` advances by
-    # exactly one per /analyze run (see upsert_result's docstring).
-    run_started_ms = int(time.time() * 1000)
 
-    try:
-        
-        if has_evaluator(property_name):
-            clear_previous_flags(
-                db, task_id, gig_id, property_name, flag_codes_for(property_name)
-            )
+
+    with analysis_slots:
+        registry.mark_running(job_id)
+
+        run_started_ms = int(time.time() * 1000)
 
         try:
-            result = run_claude(prompt, image_urls)
-        except ClaudeRunError as e:
-            error_type, error_text = e.error_type, str(e)[:255]
-            upsert_result(
-                db,
-                task_id,
-                item_type,
-                property_name=property_name,
-                status="failed",
-                property_result=None,
-                error_type=e.error_type,
-                error_text=(f"[{response_key}] {e}" if response_key else str(e))[:255],
-                gig_id=gig_id,
-                count_attempt=True,
-                run_started_ms=run_started_ms,
-            )
-            return
-        except Exception as e:  # noqa: BLE001 - must still land a terminal status
-            logger.exception("task=%s unexpected error during claude analysis", task_id)
-            error_type, error_text = type(e).__name__, str(e)[:255]
-            upsert_result(
-                db,
-                task_id,
-                item_type,
-                property_name=property_name,
-                status="failed",
-                property_result=None,
-                error_type=type(e).__name__,
-                error_text=(f"[{response_key}] {e}" if response_key else str(e))[:255],
-                gig_id=gig_id,
-                count_attempt=True,
-                run_started_ms=run_started_ms,
-            )
-            return
+            if has_evaluator(property_name):
+                with _short_session() as db:
+                    clear_previous_flags(
+                        db, task_id, gig_id, property_name, flag_codes_for(property_name)
+                    )
 
-        if not result.response or not result.response.strip():
-            outcome = "no_result"
-            upsert_result(
-                db,
-                task_id,
-                item_type,
-                property_name=property_name,
-                status="no_result",
-                property_result=None,
-                reason="empty_response",
-                duration_ms=result.duration_ms,
-                gig_id=gig_id,
-                count_attempt=True,
-                run_started_ms=run_started_ms,
-            )
-            return
+            try:
+                result = run_claude(prompt, image_urls)
+            except ClaudeRunError as e:
+                error_type, error_text = e.error_type, str(e)[:255]
+                with _short_session() as db:
+                    upsert_result(
+                        db,
+                        task_id,
+                        item_type,
+                        property_name=property_name,
+                        status="failed",
+                        property_result=None,
+                        error_type=e.error_type,
+                        error_text=(f"[{response_key}] {e}" if response_key else str(e))[:255],
+                        gig_id=gig_id,
+                        count_attempt=True,
+                        run_started_ms=run_started_ms,
+                    )
+                return
+            except Exception as e:  # noqa: BLE001 - must still land a terminal status
+                logger.exception("task=%s unexpected error during claude analysis", task_id)
+                error_type, error_text = type(e).__name__, str(e)[:255]
+                with _short_session() as db:
+                    upsert_result(
+                        db,
+                        task_id,
+                        item_type,
+                        property_name=property_name,
+                        status="failed",
+                        property_result=None,
+                        error_type=type(e).__name__,
+                        error_text=(f"[{response_key}] {e}" if response_key else str(e))[:255],
+                        gig_id=gig_id,
+                        count_attempt=True,
+                        run_started_ms=run_started_ms,
+                    )
+                return
 
-        parsed_response = parse_response(result.response)
+            if not result.response or not result.response.strip():
+                outcome = "no_result"
+                with _short_session() as db:
+                    upsert_result(
+                        db,
+                        task_id,
+                        item_type,
+                        property_name=property_name,
+                        status="no_result",
+                        property_result=None,
+                        reason="empty_response",
+                        duration_ms=result.duration_ms,
+                        gig_id=gig_id,
+                        count_attempt=True,
+                        run_started_ms=run_started_ms,
+                    )
+                return
 
-        # The flag evaluator sees THIS call's own response -- for a bundle
-        # piece, that's one image's answer, not a combined one, so flags
-        # (and the validationCode they raise) are specific to that photo.
-        flags = evaluate_flags(property_name, parsed_response)
+            parsed_response = parse_response(result.response)
 
-        if is_bundle_piece:
-            result_metadata = {
-                "responses": {
-                    response_key: {
+            flags = evaluate_flags(property_name, parsed_response)
+
+            with _short_session() as db:
+                if is_bundle_piece:
+                    result_metadata = {
+                        "responses": {
+                            response_key: {
+                                "response": parsed_response,
+                                "durationMs": result.duration_ms,
+                                "imageUrl": image_urls[0] if image_urls else None,
+                            }
+                        }
+                    }
+                    # manualProcess is decided from EVERY piece's answer on the
+                    # shared row (the siblings already merged in + this one), not
+                    # just this photo's: a clean result here must not un-flag a
+                    # sibling photo's issue, and -- since clear_previous_flags()
+                    # reset it to 0 before this run -- a bundle whose pieces all
+                    # come back clean does end up un-flagged.
+                    if has_evaluator(property_name):
+                        merged = fetch_bundle_responses(db, task_id, item_type, property_name)
+                        merged[response_key] = {"response": parsed_response}
+                        manual_process = 1 if any(
+                            evaluate_flags(property_name, piece.get("response"))
+                            for piece in merged.values()
+                            if isinstance(piece, dict)
+                        ) else 0
+                    else:
+                        manual_process = None
+                else:
+                    result_metadata = {
                         "response": parsed_response,
                         "durationMs": result.duration_ms,
-                        "imageUrl": image_urls[0] if image_urls else None,
+                        "imageUrls": image_urls,
                     }
-                }
-            }
-            # manualProcess is decided from EVERY piece's answer on the
-            # shared row (the siblings already merged in + this one), not
-            # just this photo's: a clean result here must not un-flag a
-            # sibling photo's issue, and -- since clear_previous_flags()
-            # reset it to 0 before this run -- a bundle whose pieces all
-            # come back clean does end up un-flagged.
-            if has_evaluator(property_name):
-                merged = fetch_bundle_responses(db, task_id, item_type, property_name)
-                merged[response_key] = {"response": parsed_response}
-                manual_process = 1 if any(
-                    evaluate_flags(property_name, piece.get("response"))
-                    for piece in merged.values()
-                    if isinstance(piece, dict)
-                ) else 0
-            else:
-                manual_process = None
-        else:
-            result_metadata = {
-                "response": parsed_response,
-                "durationMs": result.duration_ms,
-                "imageUrls": image_urls,
-            }
-            # Only propertyNames with a flag evaluator (wallPaintingAnalysis
-            # today — see validation_flags.py) get manualProcess touched at
-            # all; every other property's manualProcess is left alone.
-            manual_process = (1 if flags else 0) if has_evaluator(property_name) else None
+                    # 2+ item_types means every one of their photos was sent
+                    # to Claude TOGETHER, in this one call (see schemas.py's
+                    # AnalyzeRequest.itemTypes) -- pair each image with the
+                    # item_type it came from (same order), so a reviewer can
+                    # tell which photos fed this one combined answer. Only
+                    # when the caller's two lists actually line up; a caller
+                    # that got them out of sync still gets its result
+                    # written (never silently dropped), just without the
+                    # pairing -- logged so the mismatch doesn't go unnoticed.
+                    if len(item_types) >= 2:
+                        if len(item_types) == len(image_urls):
+                            result_metadata["itemTypes"] = item_types
+                        else:
+                            logger.warning(
+                                "task=%s itemTypes length (%d) != imageUrls length (%d),"
+                                " writing resultMetadata without the itemType/imageUrl pairing",
+                                task_id, len(item_types), len(image_urls),
+                            )
+                    # Only propertyNames with a flag evaluator (wallPaintingAnalysis
+                    # today — see validation_flags.py) get manualProcess touched at
+                    # all; every other property's manualProcess is left alone.
+                    manual_process = (1 if flags else 0) if has_evaluator(property_name) else None
 
-        upsert_result(
-            db,
-            task_id,
-            item_type,
-            property_name=property_name,
-            status="success",
-            property_result="analysed",
-            result_metadata=result_metadata,
-            replace_metadata=not is_bundle_piece,
-            duration_ms=result.duration_ms,
-            gig_id=gig_id,
-            manual_process=manual_process,
-            count_attempt=True,
-            run_started_ms=run_started_ms,
-        )
+                upsert_result(
+                    db,
+                    task_id,
+                    item_type,
+                    property_name=property_name,
+                    status="success",
+                    property_result="analysed",
+                    result_metadata=result_metadata,
+                    replace_metadata=not is_bundle_piece,
+                    duration_ms=result.duration_ms,
+                    gig_id=gig_id,
+                    manual_process=manual_process,
+                    count_attempt=True,
+                    run_started_ms=run_started_ms,
+                )
 
-        outcome = "success"
+                outcome = "success"
 
-        if flags:
-            raise_validation_reasons(
-                db, task_id, gig_id, response_key or item_type, "ai_analysis", flags
-            )
-    except Exception as e:  # noqa: BLE001 - keep the registry honest even if the DB write blew up
-        logger.exception("task=%s error after claude analysis", task_id)
-        outcome, error_type, error_text = "failed", type(e).__name__, str(e)[:255]
-        raise
-    finally:
-        db.close()
-        registry.mark_finished(job_id, outcome, error_type, error_text)
+                if flags:
+                    raise_validation_reasons(
+                        db, task_id, gig_id, response_key or item_type, "ai_analysis", flags
+                    )
+        except Exception as e:  # noqa: BLE001 - keep the registry honest even if the DB write blew up
+            logger.exception("task=%s error after claude analysis", task_id)
+            outcome, error_type, error_text = "failed", type(e).__name__, str(e)[:255]
+            raise
+        finally:
+            registry.mark_finished(job_id, outcome, error_type, error_text)
 
 
 @router.post(

@@ -14,13 +14,23 @@ class AnalyzeRequest(BaseModel):
     # name so an older caller that doesn't send this still behaves exactly
     # as before.
     propertyName: str = PROPERTY_NAME
-    # The item_type each entry of imageUrls came from, same order/length --
-    # when a propertyName bundles several item_types' photos into one call,
-    # Claude still gives one combined answer, but this lets resultMetadata
-    # pair each image with the item_type it came from, so a reviewer can
-    # tell which photos fed it. Empty (or mismatched length vs imageUrls)
-    # falls back to not pairing -- the single-image case, where itemType
-    # above already says which photo it was.
+    # The item_type each entry of imageUrls came from, same order/length.
+    # Three shapes, by length:
+    #   0   ordinary single-image call -- itemType above already says
+    #       which photo it was.
+    #   1   one piece of a SPLIT bundle: a propertyName with several
+    #       item_types dispatched as several /analyze calls, each sent
+    #       ONE photo and getting its OWN answer, merged into
+    #       resultMetadata.responses[itemTypes[0]] so the pieces
+    #       accumulate on one row instead of clobbering each other.
+    #   2+  a COMBINED call: every photo sent together in ONE call, read
+    #       by Claude in the SAME prompt, producing ONE combined answer
+    #       for the whole propertyName -- resultMetadata then pairs each
+    #       imageUrls entry with the itemTypes entry it came from (same
+    #       order), so a reviewer can tell which photos fed that answer.
+    #       A length that doesn't match imageUrls skips the pairing
+    #       rather than guessing, but the result is still written.
+    # See app/routers/analyze.py's is_bundle_piece / is_combined_multi.
     itemTypes: list[str] = []
 
 

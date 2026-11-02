@@ -47,6 +47,38 @@ The request never waits for Claude — it's a fire-and-forget call. There's no
 `pending`/`running` placeholder row either; the first (and only) row written
 for a task is already the final outcome.
 
+### Several photos, one call
+
+When a task has several photos of different `itemType`s that one `propertyName`
+should cover (e.g. a shop's glow sign, painting, and sunboard), there are two
+ways to analyse them, both going through the same `itemTypes` field
+(`AnalyzeRequest.itemTypes` in `app/schemas.py`):
+
+- **Split** — the caller sends one `/analyze` call per photo, each with
+  `itemTypes` holding that one `itemType`. Each call gets its own Claude
+  answer, and the answers accumulate into `resultMetadata.responses[itemType]`
+  on the same row rather than overwriting each other.
+- **Combined** — the caller sends ONE `/analyze` call with every photo's URL
+  in `imageUrls` and every matching `itemType` in `itemTypes` (same order).
+  Claude reads all of them together in a single prompt and gives back ONE
+  combined answer, written as `resultMetadata.response` with an `itemTypes`
+  array alongside `imageUrls` so a reviewer can tell which photo is which.
+
+This service only reacts to what it's sent — it never decides which mode to
+use. On the gogig-detections side, that choice comes from `GigDetails.
+propertyNameConfig` itself (or a jobType's `default_config` fallback —
+see `ai_analysis_jobs.py`'s `resolve_property_config`). A propertyName's
+entry is either the legacy flat list of item_types (split, unchanged
+default) or `{"itemTypes": [...], "combinedCall": true}` to switch that
+propertyName to combined:
+
+```json
+{
+  "wallPaintingAnalysis": ["glow_board"],
+  "findLeads": {"itemTypes": ["acp_board", "shutter_board"], "combinedCall": true}
+}
+```
+
 ### Re-running a task
 
 `POST /analyze` for a task that already has an `ai_analysis` result is a
@@ -102,6 +134,40 @@ This registry is per-process: it only knows about jobs accepted by the uvicorn
 worker you're talking to, and it resets on restart. The service runs as a
 single worker today, so in practice that's everything — but if you ever scale
 to multiple workers, each will report only its own jobs.
+
+### Sizing for a small box
+
+`POST /analyze` returns instantly, but each job's real work is a `claude -p`
+subprocess (a full Node.js process) that can run for minutes
+(`CLAUDE_TIMEOUT_SECONDS`, default 300s). FastAPI's background tasks have no
+concurrency limit of their own — every accepted request starts its subprocess
+immediately — so firing many `/analyze` calls at once on a small instance
+(e.g. an EC2 t3.small, 2GB RAM) can exhaust its memory/CPU and make the whole
+service, including unrelated requests, stop responding.
+
+Two things bound this:
+
+- **`MAX_CONCURRENT_ANALYSES`** (default `3`) caps how many jobs are actively
+  running their `claude` subprocess at the same time — see
+  `app/services/concurrency.py`. Extra jobs wait in-process (visible as
+  `queued` in `GET /analyze/jobs`) instead of all spawning a subprocess at
+  once. Lower it further on a smaller box; raise it once you've confirmed the
+  box has headroom. There's no universally correct number — watch memory
+  under real load (`free -h`, or CloudWatch) and tune from there.
+- Each job's DB session is now scoped tightly around the handful of queries it
+  needs, never held open across the `claude` call itself. A session sitting
+  idle for the length of that call, multiplied across every concurrent job,
+  is what exhausts `DB_POOL_SIZE + DB_MAX_OVERFLOW` (30 connections by
+  default) — and once that pool is exhausted, *every* request needing a
+  connection blocks waiting for one, including an unrelated `/analyze`'s own
+  task lookup. That's usually what "stops responding past N jobs" actually
+  is, more than raw memory.
+
+If you still need more throughput than one small box gives you, the honest
+fix is a bigger instance (or more of them) rather than pushing
+`MAX_CONCURRENT_ANALYSES` past what the box can hold — a `claude` subprocess
+that gets OOM-killed mid-run just becomes a `failed` result instead of a slow
+one.
 
 ### Auth
 
