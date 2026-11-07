@@ -25,6 +25,83 @@ uses: the outcome lands in `TaskActionResults` under the action `ai_analysis`,
 so anything already reading that table (reports, dashboards, review tools) can
 pick it up without knowing this service exists.
 
+## The pull worker (`app/worker`)
+
+**This is the current path.** The `POST /analyze` service below is the original
+one, kept for reference — it needs a box that gogig-detections can open a
+connection to, and the box running the model is now a laptop behind NAT. So the
+flow is inverted: gogig-detections' `ai_analysis` action marks each task's
+`TaskActionResults` row `awaiting_ai`, and this worker pulls the work.
+
+```
+          gogig-detections (ECS)                    this laptop
+          ──────────────────────                    ───────────
+  ai_analysis sets status='awaiting_ai'
+                                        GET  /ai-analysis/tasks   ◀── poll
+            prompt + image URLs ───────▶
+                                                     fetch images, run ollama
+                                        POST /ai-analysis/results ───▶
+  parses, evaluates flags, writes the
+  row, raises TaskValidationReasons
+```
+
+The worker holds **no database credentials and no copy of the prompts**. The
+prompt and the image URLs arrive with the work, and gogig-detections does all
+the interpretation, so nothing here can drift from the prompts it is answering.
+
+```bash
+python -m app.worker              # poll until stopped
+python -m app.worker --status     # preflight + queue depth, run nothing
+python -m app.worker --once       # one poll, then exit (cron, or a smoke test)
+python -m app.worker --dry-run    # run the model, post nothing back
+python -m app.worker --limit 1 -v # one task, verbose
+```
+
+Config is `DETECTIONS_BASE_URL` + `DETECTIONS_API_KEY` and the `OLLAMA_*` /
+`WORKER_*` vars — see `.env.example`. `app/worker/settings.py` is a separate
+settings class from `app/core/settings.py` on purpose: that one requires
+`DB_URL` and `JWT_SECRET` because it configures the FastAPI service, and asking
+the laptop for a database credential it must not have would be wrong.
+
+One module per concern:
+
+| file | what it does |
+|---|---|
+| `settings.py` | env config, validated at startup |
+| `detections_api.py` | the two HTTP calls, and the payload dataclasses |
+| `images.py` | fetch an image URL, base64 it for the model |
+| `ollama_runner.py` | one prompt + images → one answer, via `/api/chat` |
+| `runner.py` | one task: run its calls, post its answers |
+| `loop.py` | poll, back off when idle, shut down cleanly |
+| `__main__.py` | the CLI and the preflight |
+
+Things worth knowing:
+
+- **A propertyName's calls are posted in one request.** gogig-detections clears
+  the previous run's flags once per request and decides `manualProcess` from
+  every photo under the propertyName, so posting them one at a time would let a
+  clean photo un-flag an issue a sibling photo just raised.
+- **Sequential, not concurrent.** The model is one local process with one GPU
+  behind it; running two analyses at once makes both slower rather than
+  finishing sooner. No thread pool, unlike the service's
+  `app/services/concurrency.py`.
+- **Nothing is claimed.** A row stays `awaiting_ai` until its result is
+  written, so a failed post just means the work comes back on a later poll —
+  and two workers would both pick up the same tasks. Add a claim/lease before
+  running a second one.
+- **`keep_alive` keeps the model resident** between calls (default `30m`).
+  Reloading ~17GB of weights per call would cost far more than the inference.
+- **`OLLAMA_TIMEOUT_SECONDS` defaults to 900.** `qwen3-vl:30b` is a 30B MoE
+  that does not fit an 8GB card, so most of it is offloaded to system RAM and
+  one image can take minutes. A short timeout just turns slow answers into
+  `failed` rows; if throughput matters more than model size, a model that fits
+  VRAM is the bigger win.
+- **Preflight runs before the first task** — Ollama reachable, model pulled,
+  gogig-detections reachable and the key accepted. A wrong value would
+  otherwise surface as every row failing one at a time.
+
+---
+
 ## How it works
 
 ```

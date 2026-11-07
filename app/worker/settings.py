@@ -1,0 +1,78 @@
+"""Worker config, validated at startup rather than read ad hoc.
+
+Deliberately NOT app.core.settings: that one requires DB_URL, JWT_SECRET and
+the service key because it configures the FastAPI service. This worker talks to
+gogig-detections over HTTP and never touches a database, so requiring a DB_URL
+on the laptop would be asking for a credential it must not have.
+"""
+from __future__ import annotations
+
+import socket
+
+from pydantic import Field, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class WorkerSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+
+    # ---- gogig-detections ---------------------------------------------------
+    detections_base_url: str = Field(alias="DETECTIONS_BASE_URL")
+    # The key gogig-detections accepts as X-API-Key (its own SERVICE_API_KEY).
+    detections_api_key: str = Field(alias="DETECTIONS_API_KEY")
+    # Separate from the model timeout: these two calls are small and should
+    # fail fast, so a dead endpoint does not look like a slow model.
+    http_timeout_seconds: int = Field(default=60, alias="WORKER_HTTP_TIMEOUT_SECONDS", gt=0)
+
+    # ---- what to ask for ----------------------------------------------------
+    # The endpoint caps this at 10 and rejects anything outside 1..10.
+    batch_size: int = Field(default=10, alias="WORKER_BATCH_SIZE", ge=1, le=10)
+    window_days: int = Field(default=7, alias="WORKER_WINDOW_DAYS", ge=1, le=30)
+
+    # ---- the loop -----------------------------------------------------------
+    poll_interval_seconds: float = Field(
+        default=30.0, alias="WORKER_POLL_INTERVAL_SECONDS", gt=0)
+    # An empty queue backs off to this, so an idle laptop is not hammering the
+    # API every 30s all night. Resets the moment work shows up.
+    idle_max_interval_seconds: float = Field(
+        default=300.0, alias="WORKER_IDLE_MAX_INTERVAL_SECONDS", gt=0)
+
+    # ---- ollama -------------------------------------------------------------
+    ollama_base_url: str = Field(default="http://127.0.0.1:11434", alias="OLLAMA_BASE_URL")
+    ollama_model: str = Field(default="qwen3-vl:30b", alias="OLLAMA_MODEL")
+    # Generous on purpose. A 30B MoE does not fit an 8GB card, so most of it is
+    # offloaded to system RAM and one image can take minutes. A short timeout
+    # here just turns slow answers into failed rows.
+    ollama_timeout_seconds: int = Field(
+        default=900, alias="OLLAMA_TIMEOUT_SECONDS", gt=0)
+    # Keeps the model resident between calls. Reloading ~17GB of weights per
+    # call would cost far more than the inference itself.
+    ollama_keep_alive: str = Field(default="30m", alias="OLLAMA_KEEP_ALIVE")
+    # 0 so the same photo gives the same verdict — these answers drive
+    # compliance flags, and a reviewer re-running one expects it to agree.
+    ollama_temperature: float = Field(default=0.0, alias="OLLAMA_TEMPERATURE", ge=0)
+    ollama_num_ctx: int | None = Field(default=None, alias="OLLAMA_NUM_CTX")
+
+    image_download_timeout_seconds: int = Field(
+        default=30, alias="IMAGE_DOWNLOAD_TIMEOUT_SECONDS", gt=0)
+
+    # ---- identity / safety --------------------------------------------------
+    worker_name: str = Field(default_factory=socket.gethostname, alias="WORKER_NAME")
+    # Run the model but post nothing back, for a first run against real tasks.
+    dry_run: bool = Field(default=False, alias="WORKER_DRY_RUN")
+
+    @field_validator("detections_base_url")
+    @classmethod
+    def _strip_trailing_slash(cls, v: str) -> str:
+        v = v.rstrip("/")
+        if not v.startswith(("http://", "https://")):
+            raise ValueError("DETECTIONS_BASE_URL must start with http:// or https://")
+        return v
+
+    @field_validator("ollama_base_url")
+    @classmethod
+    def _ollama_url(cls, v: str) -> str:
+        return v.rstrip("/")
+
+
+settings = WorkerSettings()
