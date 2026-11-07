@@ -93,7 +93,9 @@ machine yet.
 `WORKER_STOP_FILE` (default `logs/STOP`) is checked between polls and between
 tasks — never during a model call. Create it and the worker finishes the
 analysis in hand, posts that result, and exits; it then refuses to start until
-the file is gone, so a stop survives a reboot. Checked before preflight, so a
+the file is gone, so a stop survives a reboot. It is **opt-in**: under systemd a
+plain `systemctl stop` (what `deploy/wsl/stop.sh` does) is enough, and the file
+is only for staying down across a restart (`stop.sh --keep-stopped`). Checked before preflight, so a
 deliberately stopped worker does not alert about the Ollama it was told to leave
 alone, and it exits 0 so Task Scheduler does not treat it as a crash to restart.
 This exists because Windows has no SIGTERM: `request_stop` only fires on Ctrl-C,

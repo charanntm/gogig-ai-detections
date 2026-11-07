@@ -168,30 +168,37 @@ Reboot and confirm it comes back.
 
 | | |
 |---|---|
-| stop cleanly | `./deploy/wsl/stop.sh` — waits for the analysis in hand, then exits |
-| stop just this run | `./deploy/wsl/stop.sh --now` — comes back on the next boot |
-| resume | `./deploy/wsl/resume.sh` |
+| stop it | `./deploy/wsl/stop.sh` — waits for the analysis in hand; **a reboot starts it again** |
+| stop it over a reboot | `./deploy/wsl/stop.sh --keep-stopped` — stays down until you resume |
+| resume | `./deploy/wsl/resume.sh` · or `sudo systemctl start gogig-ai-worker` |
 | is it running | `systemctl is-active gogig-ai-worker` |
 | why isn't it | `journalctl -u gogig-ai-worker -n 50 --no-pager`; `cat logs/STOP` |
 | logs | `journalctl -u gogig-ai-worker -f` · `tail -f logs/worker.log` |
 | queue depth | `.venv/bin/python -m app.worker --status` |
-| after a `git pull` | `uv sync && ./deploy/wsl/stop.sh --now && sudo systemctl start gogig-ai-worker` |
+| after a `git pull` | `uv sync && ./deploy/wsl/stop.sh && sudo systemctl start gogig-ai-worker` |
 | remove | `sudo ./deploy/wsl/uninstall.sh` |
 
 ### Two kinds of stop
 
-`stop.sh` writes `logs/STOP` **and** sends SIGTERM. The signal makes the running
-process finish its current analysis; the file stops it starting again, including
-after a reboot — which matters because systemd would otherwise bring it straight
-back. `--now` sends only the signal.
+**`./deploy/wsl/stop.sh`** — the normal one. Sends SIGTERM, which reaches the
+worker's shutdown handler, so it finishes the analysis in hand, posts that
+result, and exits. The service stays `enabled`, so **a reboot starts it again**,
+and `sudo systemctl start gogig-ai-worker` starts it sooner. Use this for
+"stop for now".
+
+**`./deploy/wsl/stop.sh --keep-stopped`** — also writes `logs/STOP`, which stops
+the worker *starting* as well. That is the only way to stay down across a
+restart while the unit is still enabled, since systemd would otherwise bring it
+straight back the moment the distro boots. Needs `resume.sh` to undo. Use this
+before a Windows update, or when you want the GPU for something else for a while.
 
 Either way nothing is lost: a task that was not reached, or whose result was
 never posted, is still `awaiting_ai` and comes back on the next poll. The same
 is true of a power cut, so it is safe to pull the plug on this machine.
 
-`Restart=on-failure`, not `always`, for exactly this reason: a clean exit (stop
-file or SIGTERM) must not be restarted, or the worker would relaunch every 30
-seconds against a stop file that is doing its job.
+`Restart=on-failure`, not `always`: a clean exit is deliberate, and
+`Restart=always` would relaunch the worker every 30 seconds against a stop file
+that is doing its job.
 
 ## When it is not working
 
