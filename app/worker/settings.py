@@ -56,7 +56,21 @@ class WorkerSettings(BaseSettings):
     image_download_timeout_seconds: int = Field(
         default=30, alias="IMAGE_DOWNLOAD_TIMEOUT_SECONDS", gt=0)
 
+    # ---- logging ------------------------------------------------------------
+    # Where the log file goes. Relative paths are relative to wherever the
+    # worker was started. Set it empty to log to the console only.
+    log_file: str = Field(default="logs/worker.log", alias="WORKER_LOG_FILE")
+    log_level: str = Field(default="INFO", alias="WORKER_LOG_LEVEL")
+    # Rotating rather than append-forever: at DEBUG the model's own answers are
+    # logged, and a worker left running for weeks would otherwise fill the disk
+    # the model needs for its weights. 10MB x 5 = 50MB ceiling.
+    log_max_bytes: int = Field(default=10 * 1024 * 1024, alias="WORKER_LOG_MAX_BYTES", gt=0)
+    log_backup_count: int = Field(default=5, alias="WORKER_LOG_BACKUP_COUNT", ge=0)
+
     # ---- identity / safety --------------------------------------------------
+    # default_factory only fires when the key is ABSENT, so `WORKER_NAME=` in a
+    # .env (easy to leave behind when copying .env.example) would otherwise make
+    # this the empty string — logged and posted to /results as ''.
     worker_name: str = Field(default_factory=socket.gethostname, alias="WORKER_NAME")
     # Run the model but post nothing back, for a first run against real tasks.
     dry_run: bool = Field(default=False, alias="WORKER_DRY_RUN")
@@ -68,6 +82,22 @@ class WorkerSettings(BaseSettings):
         if not v.startswith(("http://", "https://")):
             raise ValueError("DETECTIONS_BASE_URL must start with http:// or https://")
         return v
+
+    @field_validator("worker_name")
+    @classmethod
+    def _name_or_hostname(cls, v: str) -> str:
+        return v.strip() or socket.gethostname()
+
+    @field_validator("log_level")
+    @classmethod
+    def _known_level(cls, v: str) -> str:
+        import logging as _logging
+
+        if not isinstance(_logging.getLevelName(v.upper()), int):
+            raise ValueError(
+                f"WORKER_LOG_LEVEL={v!r} is not a level name"
+                " (DEBUG/INFO/WARNING/ERROR)")
+        return v.upper()
 
     @field_validator("ollama_base_url")
     @classmethod

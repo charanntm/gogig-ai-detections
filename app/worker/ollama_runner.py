@@ -75,6 +75,9 @@ def check_available() -> str:
 
 def _options() -> dict:
     options: dict = {"temperature": settings.ollama_temperature}
+    # Truthiness on purpose, not `is not None`: an unset OLLAMA_NUM_CTX arrives
+    # as 0 from a `.env` line left at its placeholder, and sending num_ctx=0
+    # would be a worse context window than letting the model use its own.
     if settings.ollama_num_ctx:
         options["num_ctx"] = settings.ollama_num_ctx
     return options

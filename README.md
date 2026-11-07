@@ -73,7 +73,32 @@ One module per concern:
 | `ollama_runner.py` | one prompt + images → one answer, via `/api/chat` |
 | `runner.py` | one task: run its calls, post its answers |
 | `loop.py` | poll, back off when idle, shut down cleanly |
+| `logging_setup.py` | console + rotating log file |
 | `__main__.py` | the CLI and the preflight |
+
+### Logs
+
+Everything goes to the console **and** to a rotating file — the worker runs
+unattended with no CloudWatch behind it, so an overnight failure has to
+survive the terminal being closed.
+
+```
+WORKER_LOG_FILE=logs/worker.log   # empty, or --log-file -, for console only
+WORKER_LOG_LEVEL=INFO             # -v overrides to DEBUG
+WORKER_LOG_MAX_BYTES=10485760     # 10MB per file
+WORKER_LOG_BACKUP_COUNT=5         # so 50MB total, worst case
+```
+
+`logs/` is gitignored. The path is relative to where the worker was started,
+which has to be the repo root for `python -m app.worker` to resolve the
+package. The first line of every run names the file it is writing to, so a log
+someone hands you says where it came from. Rotating rather than
+append-forever: at DEBUG the model's own answers are logged, and a worker left
+running for weeks would otherwise fill the disk the weights need.
+
+The file is opened as UTF-8 explicitly. The prompts carry em-dashes and a Hindi
+reference, and on Windows the default encoding (cp1252) would raise
+`UnicodeEncodeError` partway through a log line.
 
 Things worth knowing:
 

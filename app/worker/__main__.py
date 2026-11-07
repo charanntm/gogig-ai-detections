@@ -5,6 +5,11 @@
     python -m app.worker --dry-run       run the model, post nothing
     python -m app.worker --status        queue depth and preflight only
     python -m app.worker --limit 1       smaller batch than WORKER_BATCH_SIZE
+    python -m app.worker --log-file -    console only, no file
+
+Logs go to the console AND to WORKER_LOG_FILE (default logs/worker.log,
+rotating) — the worker runs unattended on a laptop with no CloudWatch behind
+it, so an overnight failure has to survive the terminal being closed.
 
 Both dependencies are checked before the first task rather than on it: a wrong
 DETECTIONS_BASE_URL or an unpulled model would otherwise show up as every row
@@ -16,19 +21,9 @@ import argparse
 import logging
 import sys
 
-from app.worker import detections_api, loop, ollama_runner
+from app.worker import detections_api, logging_setup, loop, ollama_runner
 from app.worker.detections_api import DetectionsApiError
 from app.worker.settings import settings
-
-
-def configure_logging(verbose: bool) -> None:
-    logging.basicConfig(
-        level=logging.DEBUG if verbose else logging.INFO,
-        format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
-        datefmt="%H:%M:%S",
-    )
-    # httpx logs every request at INFO, which buries the worker's own lines.
-    logging.getLogger("httpx").setLevel(logging.WARNING)
 
 
 def preflight(log: logging.Logger) -> bool:
@@ -70,10 +65,14 @@ def main(argv: list[str] | None = None) -> int:
                         help="preflight and queue depth only, run nothing")
     parser.add_argument("--limit", type=int, default=None,
                         help=f"tasks per poll (1-10, default {settings.batch_size})")
+    parser.add_argument("--log-file", default=None, metavar="PATH",
+                        help="override WORKER_LOG_FILE; '-' for console only")
     parser.add_argument("-v", "--verbose", action="store_true")
     args = parser.parse_args(argv)
 
-    configure_logging(args.verbose)
+    log_file = None if args.log_file is None else (
+        "" if args.log_file == "-" else args.log_file)
+    written_to = logging_setup.configure(args.verbose, log_file)
     log = logging.getLogger("worker")
 
     if args.dry_run:
@@ -86,6 +85,9 @@ def main(argv: list[str] | None = None) -> int:
     log.info("worker %r · model %s · batch %d · window %dd%s",
              settings.worker_name, settings.ollama_model, settings.batch_size,
              settings.window_days, " · DRY RUN" if settings.dry_run else "")
+    # Logged, not just returned, so the first thing in the file says which file
+    # it is — useful when someone is handed a log and asked where it came from.
+    log.info("logging to %s", written_to.resolve() if written_to else "the console only")
 
     if not preflight(log):
         return 1
