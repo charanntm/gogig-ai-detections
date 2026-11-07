@@ -67,6 +67,29 @@ class WorkerSettings(BaseSettings):
     log_max_bytes: int = Field(default=10 * 1024 * 1024, alias="WORKER_LOG_MAX_BYTES", gt=0)
     log_backup_count: int = Field(default=5, alias="WORKER_LOG_BACKUP_COUNT", ge=0)
 
+    # ---- stopping -----------------------------------------------------------
+    # Create this file and the worker finishes the analysis in hand, then exits.
+    # Windows has no SIGTERM — Stop-ScheduledTask calls TerminateProcess, which
+    # does not run Python signal handlers — so a file is the only way to ask a
+    # scheduled task to stop cleanly rather than killing it mid-model-call.
+    # Delete it to let the worker start again. Empty disables the check.
+    stop_file: str = Field(default="logs/STOP", alias="WORKER_STOP_FILE")
+
+    # ---- alerting -----------------------------------------------------------
+    # Same env var as gogig-detections and the FastAPI service, on purpose: one
+    # shared secret under one name, and all three services' alerts land in the
+    # same channel. Unset = alerting silently no-ops.
+    slack_webhook_url: str | None = Field(
+        default=None, alias="UNHANDLED_SLACK_WEBHOOK_URL")
+    # Consecutive failures before the first alert. One failed poll on flaky
+    # home wifi is not worth a notification; three in a row is.
+    alert_after_failures: int = Field(
+        default=3, alias="WORKER_ALERT_AFTER_FAILURES", ge=1)
+    # Then at most one alert per kind per this long, so a weekend-long outage
+    # is a handful of messages rather than thousands.
+    alert_cooldown_minutes: int = Field(
+        default=60, alias="WORKER_ALERT_COOLDOWN_MINUTES", ge=1)
+
     # ---- identity / safety --------------------------------------------------
     # default_factory only fires when the key is ABSENT, so `WORKER_NAME=` in a
     # .env (easy to leave behind when copying .env.example) would otherwise make

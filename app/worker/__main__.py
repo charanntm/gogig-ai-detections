@@ -21,19 +21,26 @@ import argparse
 import logging
 import sys
 
-from app.worker import detections_api, logging_setup, loop, ollama_runner
+from app.worker import (alerting, detections_api, logging_setup, loop,
+                        ollama_runner)
 from app.worker.detections_api import DetectionsApiError
 from app.worker.settings import settings
+
+
+# What preflight found wrong, for the alert body.
+problems: list[str] = []
 
 
 def preflight(log: logging.Logger) -> bool:
     """Both ends reachable? Returns False with a readable reason, rather than
     a traceback, so a misconfigured laptop is obvious."""
     ok = True
+    problems.clear()
     try:
         log.info("ollama: %s", ollama_runner.check_available())
     except ollama_runner.OllamaError as e:
         log.error("ollama is not usable (%s): %s", e.error_type, e)
+        problems.append(f"ollama ({e.error_type}): {e}")
         ok = False
 
     try:
@@ -47,9 +54,12 @@ def preflight(log: logging.Logger) -> bool:
             log.info("oldest task has been waiting %.1f hour(s)", oldest / 3600)
     except DetectionsApiError as e:
         log.error("gogig-detections is not reachable: %s", e)
+        problems.append(f"gogig-detections: {e}")
         if e.status in (401, 403):
             log.error("that is an auth failure — check DETECTIONS_API_KEY against"
                       " gogig-detections' SERVICE_API_KEY")
+            problems.append("auth failure — check DETECTIONS_API_KEY against"
+                            " gogig-detections' SERVICE_API_KEY")
         ok = False
     return ok
 
@@ -89,7 +99,24 @@ def main(argv: list[str] | None = None) -> int:
     # it is — useful when someone is handed a log and asked where it came from.
     log.info("logging to %s", written_to.resolve() if written_to else "the console only")
 
+    # Before preflight on purpose: a laptop told to stay stopped should not
+    # also fire a "will not start" alert for an Ollama that is deliberately
+    # off. Exit 0, not 1 — Task Scheduler restarts on failure, so a non-zero
+    # here would have it relaunching every couple of minutes forever against a
+    # stop file that is doing its job.
+    reason = loop.stop_file_reason()
+    if reason is not None:
+        log.info("not starting: %s", reason)
+        log.info("delete that file to let the worker run again")
+        return 0
+
     if not preflight(log):
+        # Immediately, with no streak to cross: the worker is exiting, so there
+        # is no second occurrence coming. A laptop that reboots into a bad
+        # config would otherwise sit there doing nothing, silently.
+        alerting.fatal("preflight", "\n".join(problems),
+                       Model=settings.ollama_model,
+                       Detections=settings.detections_base_url)
         return 1
     if args.status:
         return 0

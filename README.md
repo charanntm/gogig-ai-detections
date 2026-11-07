@@ -72,9 +72,40 @@ One module per concern:
 | `images.py` | fetch an image URL, base64 it for the model |
 | `ollama_runner.py` | one prompt + images → one answer, via `/api/chat` |
 | `runner.py` | one task: run its calls, post its answers |
-| `loop.py` | poll, back off when idle, shut down cleanly |
+| `loop.py` | poll, back off when idle, stop cleanly (signal or stop file) |
 | `logging_setup.py` | console + rotating log file |
 | `__main__.py` | the CLI and the preflight |
+
+### Running it on the Windows laptop
+
+`deploy/windows/` has the startup setup — a launcher that waits for Ollama, and
+a Scheduled Task that runs it at logon. See
+[deploy/windows/README.md](deploy/windows/README.md); those scripts have not
+been run on Windows yet.
+
+### Stopping it cleanly
+
+`WORKER_STOP_FILE` (default `logs/STOP`) is checked between polls and between
+tasks — never during a model call. Create it and the worker finishes the
+analysis in hand, posts that result, and exits; it then refuses to start until
+the file is gone, so a stop survives a reboot. Checked before preflight, so a
+deliberately stopped worker does not alert about the Ollama it was told to leave
+alone, and it exits 0 so Task Scheduler does not treat it as a crash to restart.
+This exists because Windows has no SIGTERM: `request_stop` only fires on Ctrl-C,
+and `Stop-ScheduledTask` calls `TerminateProcess`, losing the call in flight.
+
+### Alerts
+
+With `UNHANDLED_SLACK_WEBHOOK_URL` set (the same var gogig-detections and this
+service use, so all three land in one channel), `app/worker/alerting.py` posts
+when the worker will not start, when Ollama keeps failing, when
+gogig-detections keeps failing, and when either recovers. A problem alerts only
+after `WORKER_ALERT_AFTER_FAILURES` in a row (default 3) and then at most once
+per `WORKER_ALERT_COOLDOWN_MINUTES` (default 60), so a flaky poll is quiet and
+a weekend outage is a handful of messages rather than thousands. A recovery is
+announced only if the problem was. It does not reuse
+`app/services/slack_alert.py`, which imports `app.core.settings` and so would
+drag `DB_URL` onto the laptop.
 
 ### Logs
 
@@ -86,8 +117,18 @@ survive the terminal being closed.
 WORKER_LOG_FILE=logs/worker.log   # empty, or --log-file -, for console only
 WORKER_LOG_LEVEL=INFO             # -v overrides to DEBUG
 WORKER_LOG_MAX_BYTES=10485760     # 10MB per file
-WORKER_LOG_BACKUP_COUNT=5         # so 50MB total, worst case
+WORKER_LOG_BACKUP_COUNT=5         # 5 backups + the active file = 60MB worst case
 ```
+
+Rotation is by **size, not time** — there is no retention period in days.
+`worker.log` is rolled to `worker.log.1` when it passes `WORKER_LOG_MAX_BYTES`,
+the older ones shift down, and `worker.log.5` is dropped. A task-analysis costs
+about 535 bytes at INFO, so 60MB holds roughly 115,000 of them: at what one
+laptop can physically get through (~450/day, two images a task at a minute and
+a half each) that is months of history, and the oldest lines are dropped on
+volume rather than on a date. Swap `RotatingFileHandler` for
+`TimedRotatingFileHandler` in `logging_setup.py` if you need "keep N days"
+instead.
 
 `logs/` is gitignored. The path is relative to where the worker was started,
 which has to be the repo root for `python -m app.worker` to resolve the

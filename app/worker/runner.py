@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import logging
 
-from app.worker import detections_api, images, ollama_runner
+from app.worker import alerting, detections_api, images, ollama_runner
 from app.worker.detections_api import Analysis, DetectionsApiError, Task
 from app.worker.settings import settings
 
@@ -26,6 +26,9 @@ def run_call(prompt: str, call) -> dict:
     try:
         encoded = images.fetch_b64(call.image_urls)
     except images.ImageFetchError as e:
+        # Not alerted on: an expired or missing photo URL is a data problem
+        # with one task, and it lands on that task's row where a reviewer sees
+        # it. It says nothing about the worker's health.
         logger.warning("call=%s image fetch failed: %s", call.call_key, e)
         return {"callKey": call.call_key, "errorType": images.ImageFetchError.error_type,
                 "errorText": str(e)[:2000]}
@@ -34,8 +37,14 @@ def run_call(prompt: str, call) -> dict:
         result = ollama_runner.run(prompt, encoded)
         print(result)
     except ollama_runner.OllamaError as e:
+        # Alerted on, because every one of these means NO task can be analysed
+        # — Ollama down, the model gone, out of memory, or so slow that
+        # everything times out. Timeouts included: three in a row is the box
+        # not keeping up, which somebody has to decide about.
         logger.warning("call=%s model failed (%s): %s",
                        call.call_key, e.error_type, e)
+        alerting.failure("ollama", str(e), Reason=e.error_type,
+                         Model=settings.ollama_model)
         return {"callKey": call.call_key, "errorType": e.error_type,
                 "errorText": str(e)[:2000]}
     except Exception as e:  # noqa: BLE001 — must still report something
@@ -43,6 +52,7 @@ def run_call(prompt: str, call) -> dict:
         return {"callKey": call.call_key, "errorType": type(e).__name__,
                 "errorText": str(e)[:2000]}
 
+    alerting.recovery("ollama")
     return {"callKey": call.call_key, "response": result.response,
             "durationMs": result.duration_ms}
 
@@ -89,6 +99,10 @@ def run_analysis(task: Task, analysis: Analysis) -> dict | None:
         logger.error("task=%s %s: could not post the result (%s) — the row stays"
                      " awaiting_ai and will come back round", task.task_id,
                      analysis.property_name, e)
+        # Worse than a failed fetch: the model run already happened, so this is
+        # wasted work that will be paid for again on the next poll.
+        alerting.failure("detections API", f"could not post a result: {e}",
+                         Task=task.task_id, PropertyName=analysis.property_name)
         return None
 
     logger.info("task=%s %s -> %s%s", task.task_id, analysis.property_name,
