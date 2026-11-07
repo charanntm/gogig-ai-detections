@@ -78,10 +78,15 @@ One module per concern:
 
 ### Running it on the Windows laptop
 
-`deploy/windows/` has the startup setup — a launcher that waits for Ollama, and
-a Scheduled Task that runs it at logon. See
-[deploy/windows/README.md](deploy/windows/README.md); those scripts have not
-been run on Windows yet.
+Ollama runs in WSL on that laptop, so the worker does too, supervised by
+systemd — `deploy/wsl/`, see [deploy/wsl/README.md](deploy/wsl/README.md). One
+Windows scheduled task boots the distro at logon; systemd does the rest. That
+also means `SIGTERM` reaches the shutdown handler, so `systemctl stop` finishes
+the analysis in hand rather than killing it.
+
+`deploy/windows/` is the native-Windows alternative, kept but not in use. The
+units are verified and the shell parses, but none of it has been run on the real
+machine yet.
 
 ### Stopping it cleanly
 

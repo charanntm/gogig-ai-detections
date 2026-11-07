@@ -1,4 +1,11 @@
-# Running the AI worker on a Windows laptop
+# Running the AI worker as a native Windows process
+
+> **Not the path in use.** Ollama is installed in WSL on this laptop, so the
+> worker runs there too — see [../wsl/README.md](../wsl/README.md). Keep this
+> only if you ever want the worker as a Windows process talking to a Windows
+> Ollama; it needs its own Python install, and `Stop-ScheduledTask` cannot stop
+> it gracefully because Windows has no SIGTERM for Python to catch.
+
 
 The worker polls gogig-detections for `awaiting_ai` tasks, runs them past a
 local Ollama model, and posts the answers back. This sets it up to start on its

@@ -1,0 +1,39 @@
+[Unit]
+Description=gOGig AI analysis worker (polls gogig-detections, runs the local model)
+Documentation=https://github.com/neogigogig/gogig-ai-detections/blob/main/deploy/wsl/README.md
+
+# Wants, not Requires: if Ollama is down the worker's own preflight gives a far
+# better message than a dependency failure would -- and it sends the Slack
+# alert that tells somebody. Requires would stop it ever starting, silently.
+Wants=ollama.service
+After=network-online.target ollama.service
+
+[Service]
+Type=simple
+User=__USER__
+WorkingDirectory=__REPO__
+# -u so journalctl shows lines as they happen rather than when the buffer
+# flushes, which on a worker that idles for minutes means never.
+ExecStart=__REPO__/.venv/bin/python -u -m app.worker
+
+# on-failure, NOT always. A clean exit is deliberate: either the stop file
+# (deploy/wsl/stop.sh) or a SIGTERM, both of which exit 0. Restart=always would
+# relaunch the worker every RestartSec against a stop file that is doing its
+# job, forever.
+Restart=on-failure
+RestartSec=30
+
+# On Linux SIGTERM actually reaches loop.request_stop, so `systemctl stop`
+# finishes the analysis in hand and posts that result -- no wasted model run.
+# (This is what Windows cannot do: there, TerminateProcess skips the handler.)
+# The timeout has to cover one analysis, which is minutes with a large model;
+# systemd SIGKILLs after it.
+KillSignal=SIGTERM
+TimeoutStopSec=900
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=gogig-ai-worker
+
+[Install]
+WantedBy=multi-user.target

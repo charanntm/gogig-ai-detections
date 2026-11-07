@@ -1,0 +1,24 @@
+# Fallback only. Ollama's own Linux installer (the curl | sh one) already
+# creates /etc/systemd/system/ollama.service, and install.sh leaves that alone
+# if it is there. This is for an install that did not come with a unit.
+#
+# OLLAMA_HOST stays on loopback: the worker runs in the same distro, so nothing
+# outside needs to reach it. Do not change it to 0.0.0.0 unless something
+# genuinely does -- that exposes the model server to the LAN.
+[Unit]
+Description=Ollama
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=__OLLAMA__ serve
+User=__USER__
+Restart=always
+RestartSec=3
+Environment="OLLAMA_HOST=127.0.0.1:11434"
+# Keeps the weights resident between calls. Reloading them costs far more than
+# the inference, and more again if the models sit on a /mnt/ Windows path.
+Environment="OLLAMA_KEEP_ALIVE=30m"
+
+[Install]
+WantedBy=multi-user.target
