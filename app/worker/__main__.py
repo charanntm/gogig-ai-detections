@@ -111,6 +111,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if not preflight(log):
+        # --status is somebody asking a question, not the worker failing to come
+        # up: they are reading this output right now, so paging the channel
+        # because they looked would be noise. Only a real start alerts.
+        if args.status:
+            log.error("not alerting: --status is a read-only check")
+            return 1
         # Immediately, with no streak to cross: the worker is exiting, so there
         # is no second occurrence coming. A laptop that reboots into a bad
         # config would otherwise sit there doing nothing, silently.

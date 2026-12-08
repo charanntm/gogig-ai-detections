@@ -55,6 +55,17 @@ class WorkerSettings(BaseSettings):
 
     image_download_timeout_seconds: int = Field(
         default=30, alias="IMAGE_DOWNLOAD_TIMEOUT_SECONDS", gt=0)
+    # Longest edge the model is sent, in pixels. These are full-resolution phone
+    # photos (3-4000px), and llama.cpp tiles a large image into many patches, so
+    # peak VRAM scales with resolution AND with how many images are in the call.
+    # Three untyped photos at full size is what OOMs an 8GB card. 1024 is ample
+    # for "is the brand visible / is the paint faded". 0 disables resizing.
+    image_max_edge: int = Field(default=1024, alias="WORKER_IMAGE_MAX_EDGE", ge=0)
+    image_jpeg_quality: int = Field(
+        default=85, alias="WORKER_IMAGE_JPEG_QUALITY", ge=1, le=95)
+    # On an out-of-memory error, retry the call with fewer images rather than
+    # giving up. See runner.run_call.
+    oom_retry: bool = Field(default=True, alias="WORKER_OOM_RETRY")
 
     # ---- logging ------------------------------------------------------------
     # Where the log file goes. Relative paths are relative to wherever the

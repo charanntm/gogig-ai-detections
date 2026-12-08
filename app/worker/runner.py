@@ -33,28 +33,53 @@ def run_call(prompt: str, call) -> dict:
         return {"callKey": call.call_key, "errorType": images.ImageFetchError.error_type,
                 "errorText": str(e)[:2000]}
 
-    try:
-        result = ollama_runner.run(prompt, encoded)
-        print(result)
-    except ollama_runner.OllamaError as e:
-        # Alerted on, because every one of these means NO task can be analysed
-        # — Ollama down, the model gone, out of memory, or so slow that
-        # everything times out. Timeouts included: three in a row is the box
-        # not keeping up, which somebody has to decide about.
-        logger.warning("call=%s model failed (%s): %s",
-                       call.call_key, e.error_type, e)
-        alerting.failure("ollama", str(e), Reason=e.error_type,
-                         Model=settings.ollama_model)
-        return {"callKey": call.call_key, "errorType": e.error_type,
-                "errorText": str(e)[:2000]}
-    except Exception as e:  # noqa: BLE001 — must still report something
-        logger.exception("call=%s unexpected model error", call.call_key)
-        return {"callKey": call.call_key, "errorType": type(e).__name__,
-                "errorText": str(e)[:2000]}
+    # On an out-of-memory error, halve the images and try again rather than
+    # giving up: one photo's verdict is worth far more than a failed row, and
+    # peak VRAM scales with how many images are in one call. Halving (3 -> 1,
+    # 4 -> 2 -> 1) gets there in a couple of steps instead of one at a time.
+    urls = list(call.image_urls)
+    sent_urls, sent = urls, encoded
+    hit_oom = False
 
-    alerting.recovery("ollama")
-    return {"callKey": call.call_key, "response": result.response,
-            "durationMs": result.duration_ms}
+    while True:
+        try:
+            result = ollama_runner.run(prompt, sent)
+            break
+        except ollama_runner.OllamaError as e:
+            # Alerted on even when the retry below succeeds: a box that keeps
+            # running out of memory is something somebody has to decide about,
+            # and a degraded answer must not hide it.
+            logger.warning("call=%s model failed (%s): %s",
+                           call.call_key, e.error_type, e)
+            alerting.failure("ollama", str(e), Reason=e.error_type,
+                             Model=settings.ollama_model, Images=len(sent))
+            if e.out_of_memory and settings.oom_retry and len(sent) > 1:
+                hit_oom = True
+                keep = len(sent) // 2
+                logger.warning("call=%s retrying with %d of %d image(s) after an"
+                               " out-of-memory error", call.call_key, keep, len(urls))
+                sent, sent_urls = sent[:keep], sent_urls[:keep]
+                continue
+            return {"callKey": call.call_key, "errorType": e.error_type,
+                    "errorText": str(e)[:2000]}
+        except Exception as e:  # noqa: BLE001 — must still report something
+            logger.exception("call=%s unexpected model error", call.call_key)
+            return {"callKey": call.call_key, "errorType": type(e).__name__,
+                    "errorText": str(e)[:2000]}
+
+    answer = {"callKey": call.call_key, "response": result.response,
+              "durationMs": result.duration_ms}
+    if len(sent_urls) < len(urls):
+        # The row must not claim this answer judged photos the model never saw.
+        # results.py takes resultMetadata.imageUrls from the plan unless the
+        # worker says otherwise, which is what this does.
+        logger.warning("call=%s answered from %d of %d image(s)",
+                       call.call_key, len(sent_urls), len(urls))
+        answer["usedImageUrls"] = sent_urls
+    elif not hit_oom:
+        # Only a clean, undegraded call clears the alert streak.
+        alerting.recovery("ollama")
+    return answer
 
 
 def run_analysis(task: Task, analysis: Analysis) -> dict | None:
