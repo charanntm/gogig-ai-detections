@@ -164,6 +164,79 @@ Then, so it survives an unattended restart:
 
 Reboot and confirm it comes back.
 
+## 7. Check on it remotely (optional)
+
+Everything above assumes you are at the keyboard. To run the same `systemctl`/
+`journalctl` commands from anywhere — without a port-forward, a static IP, or
+driving to wherever this laptop lives — put it on a [Tailscale](https://tailscale.com)
+tailnet:
+
+```bash
+./deploy/wsl/setup-tailscale.sh <authkey>
+```
+
+Get an auth key from <https://login.tailscale.com/admin/settings/keys> first
+(reusable, not ephemeral). See the script's own header comment for what it
+does and why (TUN/systemd preflight, Tailscale SSH instead of OpenSSH,
+`--accept-dns=false` and why). Once it's up, any other device on the same
+tailnet can run:
+
+```bash
+tailscale ssh you@<this-machine's-tailscale-name>
+./deploy/wsl/status.sh          # or journalctl -u gogig-ai-worker -f
+```
+
+No password, no key file to manage — it authenticates as your Tailscale
+identity, and access is controlled from the admin console's ACLs, not from
+anything on this box.
+
+## Double-click shortcuts (`deploy/wsl/bat/`)
+
+Windows `.bat` wrappers, so the day-to-day actions do not need a terminal.
+Copy the folder somewhere handy (Desktop, or pin them to the taskbar) — they
+reach into WSL by absolute path and do not care where they live.
+
+| file | what it does |
+|---|---|
+| `worker-status.bat` | enabled? running? stop file? models loaded? queue depth? last 10 log lines |
+| `worker-logs.bat` | follows `logs/worker.log`; Ctrl-C stops *watching*, not the worker |
+| `worker-stop.bat` | stops it cleanly — a reboot starts it again |
+| `worker-stop-until-resumed.bat` | also keeps it down over reboots, with a note saying who and when |
+| `worker-resume.bat` | clears the stop file and starts it |
+
+**Edit `_config.bat` first** if your setup differs from the defaults:
+
+```bat
+set "DISTRO="                        rem empty = your default distro
+set "REPO=~/gogig-ai-detections"     rem the path INSIDE WSL
+```
+
+`DISTRO` is not auto-detected on purpose: `wsl -l -q` outputs UTF-16LE, which
+`cmd`'s `for /f` reads as garbage with embedded nulls — a reliable way to end up
+with a distro name that looks right and matches nothing. Leave it empty and WSL
+uses your default, or type the name.
+
+Each one ends with `pause` so a double-clicked window stays open for you to read.
+
+### The sudo prompt
+
+`worker-stop.bat` and `worker-resume.bat` run `sudo systemctl` inside WSL, so
+they will ask for your WSL password. That works — the window is interactive —
+but to skip it:
+
+```bash
+sudo ./deploy/wsl/allow-sudoless-control.sh
+```
+
+That installs `/etc/sudoers.d/gogig-ai-worker` allowing exactly
+`systemctl start|stop|restart gogig-ai-worker.service` without a password, and
+nothing else. It validates the rule with `visudo -c` before installing it,
+because a malformed sudoers file locks you out of `sudo` entirely — including
+the `sudo` you would need to repair it. Undo with
+`sudo rm /etc/sudoers.d/gogig-ai-worker`.
+
+`worker-status.bat` and `worker-logs.bat` never need sudo.
+
 ## Day to day
 
 | | |
@@ -175,6 +248,7 @@ Reboot and confirm it comes back.
 | why isn't it | `journalctl -u gogig-ai-worker -n 50 --no-pager`; `cat logs/STOP` |
 | logs | `journalctl -u gogig-ai-worker -f` · `tail -f logs/worker.log` |
 | queue depth | `.venv/bin/python -m app.worker --status` |
+| check on it from elsewhere | `./deploy/wsl/setup-tailscale.sh <authkey>` once, then `tailscale ssh you@<name>` from anywhere |
 | after a `git pull` | `uv sync && ./deploy/wsl/stop.sh && sudo systemctl start gogig-ai-worker` |
 | remove | `sudo ./deploy/wsl/uninstall.sh` |
 

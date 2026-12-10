@@ -88,6 +88,32 @@ the analysis in hand rather than killing it.
 units are verified and the shell parses, but none of it has been run on the real
 machine yet.
 
+### Running out of VRAM
+
+An 8GB card is the binding constraint, and three images in one call is what
+pushes it over. Three things work together:
+
+- **`WORKER_IMAGE_MAX_EDGE` (1024)** — `images.py` shrinks every photo before
+  the model sees it. A 4032×3024 phone photo becomes 1024×768: **16× fewer
+  pixels**, 5.8MB → 53KB, and the vision encoder allocates per patch. This is
+  the change that actually moves the ceiling. Pillow is a base dependency; if
+  it is missing, images go full-size with one warning rather than failing.
+- **`ollama_out_of_memory`** — Ollama reports an OOM as a plain HTTP 500 with
+  the allocator's message in the body, so `ollama_runner` matches on that text
+  and gives it its own `errorType`. A row then reads as a capacity problem, not
+  a bug, and the message names the three levers.
+- **`WORKER_OOM_RETRY`** — on an OOM the worker halves the images and tries
+  again (3 → 1, 4 → 2 → 1) instead of failing the row. A degraded answer posts
+  `usedImageUrls`, and the row records `analysedImageCount` /
+  `plannedImageCount` — so it never claims to have judged photos the model
+  never saw. The alert still fires: a box that keeps running out of memory is
+  worth knowing about even when the retry papers over it.
+
+Beyond that: a smaller model (`qwen3-vl:4b` leaves real headroom on 8GB),
+`maxUntypedImages` on the gig's propertyName, and
+`OLLAMA_MAX_LOADED_MODELS=1` / `OLLAMA_NUM_PARALLEL=1` so Ollama does not hold
+two models resident.
+
 ### Stopping it cleanly
 
 `WORKER_STOP_FILE` (default `logs/STOP`) is checked between polls and between
